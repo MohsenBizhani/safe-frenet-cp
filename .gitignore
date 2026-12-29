@@ -1,4 +1,3 @@
-@'
 # Datasets (Argoverse 2 / DuckDB)
 dataset/
 *.parquet
@@ -7,32 +6,56 @@ dataset/
 *.zip
 *.duckdb
 *.duckdb.wal
+log_map_archive_*.json
 
 # Python & Environments
 __pycache__/
 *.py[cod]
+*$py.class
 .venv/
 venv/
+env/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
 
-# Model Checkpoints & Logs
+# Model Checkpoints, Logs & Experiment Tracking
 checkpoints/
 outputs/
+logs/
 *.pt
 *.pth
 *.ckpt
+*.onnx
 wandb/
+mlruns/
+tb_logs/
 
-# C++ Build Artifacts
+# C++ / CMake / nanobind Build Artifacts
 cpp/planner/build/
+cpp/**/build/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
 *.pyd
 *.so
+*.dylib
 *.obj
+*.o
+*.lib
+*.a
 *.exe
 *.dll
+*.pdb
+
+# Jupyter Notebooks
+.ipynb_checkpoints/
 
 # IDE & OS
 .vscode/
+.idea/
 .DS_Store
 Thumbs.db
-'@ | Set-Content -Path .gitignore -Encoding UTF8
