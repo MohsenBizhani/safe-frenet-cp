@@ -1,0 +1,38 @@
+@'
+# Datasets (Argoverse 2 / DuckDB)
+dataset/
+*.parquet
+*.tar
+*.tar.gz
+*.zip
+*.duckdb
+*.duckdb.wal
+
+# Python & Environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Model Checkpoints & Logs
+checkpoints/
+outputs/
+*.pt
+*.pth
+*.ckpt
+wandb/
+
+# C++ Build Artifacts
+cpp/planner/build/
+*.pyd
+*.so
+*.obj
+*.exe
+*.dll
+
+# IDE & OS
+.vscode/
+.DS_Store
+Thumbs.db
+'@ | Set-Content -Path .gitignore -Encoding UTF8
