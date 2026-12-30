@@ -1,24 +1,27 @@
 # Tasks: planner-native conformal tubes + HiVT-Lite-Map
 
-Status: **approved direction, not started.** After you approve these spec files, work starts
-on a new branch from `main` (`cd4b0f1`), for example `feat/planner-native-cp`. PRs follow
-milestone boundaries.
+Status: **M0 in progress** on branch `feat/planner-native-cp` (from `main` at `cd4b0f1`).
+PRs follow milestone boundaries.
 
 Each task lists the requirements it covers. A gate blocks every later milestone until it
 passes or you decide otherwise.
 
 ## M0 — Infrastructure (CPU only)
 
-- [ ] 0.1 `src/data/splits.py`: write `splits/val_dev.csv` / `splits/val_final.csv` (hash,
+- [x] 0.1 `src/data/splits.py`: write `splits/val_dev.csv` / `splits/val_final.csv` (hash,
   seed 1001, 50/50). Tests: deterministic, disjoint, complete, no overlap with `train_fit` /
   `train_calibration`. Add the `train.py` guard against `val_final` ids. _R1.1–R1.3_
+  Done: CSVs generated from the official AV2 S3 val listing (24,988 ids → 12,439 / 12,549).
+  Rerunning the CLI on the local `dataset/val` must print `unchanged` for both files.
 - [ ] 0.2 `src/data/av2_map.py`: JSON parser (lanes, crosswalks, resampling, width, flags);
   no `av2` import (test greps imports). Audit on 2,000 `train_fit` scenarios: element counts
   within 100/150 m, truncation at M = 160, missing maps, per-substage parse time.
   **Decision:** freeze `M`. _R2.1–R2.5_
-- [ ] 0.3 `src/runtime/timing.py`: `timing.jsonl` writer, CUDA-event timers, step summaries,
+  Code done. Preliminary audit on 300 real `train_fit` scenarios: M = 160 (0.7% lose an
+  element within 100 m). The 2,000-scenario audit on your machine freezes `M`.
+- [x] 0.3 `src/runtime/timing.py`: `timing.jsonl` writer, CUDA-event timers, step summaries,
   memory sampling. Tests: schema, flush, summary statistics. _R5.1–R5.3_
-- [ ] 0.4 `src/runtime/checkpoint.py`: atomic save (tmp → fsync → rotate `.prev` → replace →
+- [x] 0.4 `src/runtime/checkpoint.py`: atomic save (tmp → fsync → rotate `.prev` → replace →
   sidecar), verified load with fallback, config and manifest hash checks. Tests: a corrupt or
   truncated `last.pt` falls back to `.prev`; an exception during save leaves `last.pt`
   intact. _R4.1–R4.3_
