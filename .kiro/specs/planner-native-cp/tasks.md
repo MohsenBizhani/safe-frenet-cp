@@ -84,15 +84,19 @@ passes or you decide otherwise.
 
 ## M2a — HiVT-Lite-Map on the 25% subset (≈ 5–6 GPU-h)
 
-- [ ] 2.1 `src/predictor/hivt_lite_map.py`: encoder (type embedding, map PointNet, kNN fusion
+- [x] 2.1 `src/predictor/hivt_lite_map.py`: encoder (type embedding, map PointNet, kNN fusion
   on anchors only), proposal + refinement decoder, oriented head and `scale_axes`, isotropic
   variant. Tests: output contract, rigid-transform invariance ≤ 1e-4 m, masked inputs
   ignored, `input_keys` excludes targets, future-row removal leaves inputs identical,
   ≤ 5.0 M parameters, kNN candidate tensor shape. _R6.1–R6.5_
-- [ ] 2.2 `HiVTLiteMapLoss`. Tests: finite bf16 backward pass; NLL equals a closed form on a
+- [x] 2.2 `HiVTLiteMapLoss`. Tests: finite bf16 backward pass; NLL equals a closed form on a
   toy case; `k_F` selection matches brier's `k*`. _R6.6_
-- [ ] 2.3 Smoke run on 2,000 scenarios plus a 500-step profile at batch 32 (and 48, if it
+- [ ] 2.3 (commands in `docs/m2a_runbook.md`) Smoke run on 2,000 scenarios plus a 500-step profile at batch 32 (and 48, if it
   fits).
+  2.1/2.2 done: 2.75 M parameters; trainer flags `--model hivt_lite_map`, `--head`,
+  `--grad-accum`, `--train-subset-fraction/--train-subset-seed`, `--weight-decay`; resume is
+  bit-identical with gradient accumulation (CPU test); export and the planner study accept
+  the new checkpoints. Before 2.4: rerun the G0 training kill test (runbook D.1–D.3).
 - [ ] 2.4 Two subset runs (oriented and isotropic head), 20 epochs each, `--stop-at 13:40`.
 - [ ] 2.5 **Gate G2a** (memory, time projection, `val_dev` minFDE6 ≤ 1.75).
 
