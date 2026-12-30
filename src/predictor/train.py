@@ -12,6 +12,7 @@ import csv
 import json
 import math
 import random
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from torch.utils.data import DataLoader
 
 from src.predictor.dataset import AV2MotionDataset
 from src.predictor.hivt_lite import HiVTLite, HiVTLiteLoss
+from src.predictor.timing import estimate_remaining, format_duration
 
 MISS_THRESHOLD_M = 2.0
 MAX_GRAD_NORM = 5.0
@@ -255,7 +257,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     log = {"args": config, "device": device.type, "amp": amp, "history": []}
     best_fde = math.inf
 
+    training_start = time.perf_counter()
     for epoch in range(1, args.epochs + 1):
+        epoch_start = time.perf_counter()
         lr = optimizer.param_groups[0]["lr"]
         train_losses = train_one_epoch(
             model, train_loader, criterion, optimizer, scaler, device, amp
@@ -277,12 +281,20 @@ def main(argv: Sequence[str] | None = None) -> None:
             )
             tmp_path.replace(args.save_dir / CHECKPOINT_NAME)
 
+        now = time.perf_counter()
+        epoch_seconds = now - epoch_start
+        elapsed_seconds = now - training_start
+        eta_seconds = estimate_remaining(elapsed_seconds, epoch, args.epochs)
+
         log["history"].append(
             {
                 "epoch": epoch,
                 "lr": lr,
                 **{f"train_{key}": value for key, value in train_losses.items()},
                 **val_metrics,
+                "epoch_seconds": epoch_seconds,
+                "elapsed_seconds": elapsed_seconds,
+                "eta_seconds": eta_seconds,
             }
         )
         tmp_path = args.save_dir / f"{METRICS_NAME}.tmp"
@@ -292,7 +304,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         print(
             f"epoch {epoch}/{args.epochs} lr={lr:.2e} loss={train_losses['loss']:.4f} "
             f"minADE6={val_metrics['minADE6']:.3f} minFDE6={val_metrics['minFDE6']:.3f} "
-            f"MR6={val_metrics['MR6']:.3f}"
+            f"MR6={val_metrics['MR6']:.3f} time={epoch_seconds:.1f}s "
+            f"elapsed={format_duration(elapsed_seconds)} eta={format_duration(eta_seconds)}",
+            flush=True,  # so that redirected logs show progress as it happens
         )
 
 

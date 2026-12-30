@@ -101,7 +101,7 @@ def _write_scenario(split_dir: Path, scenario_id: str) -> None:
     pq.write_table(pa.Table.from_pylist(rows), path)
 
 
-def test_single_epoch_smoke_run(tmp_path, monkeypatch):
+def test_single_epoch_smoke_run(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     for scenario_id in ("t0", "t1", "t2"):
         _write_scenario(tmp_path / "train", scenario_id)
@@ -140,3 +140,8 @@ def test_single_epoch_smoke_run(tmp_path, monkeypatch):
     assert len(log["history"]) == 1
     for key, value in checkpoint["val_metrics"].items():
         assert log["history"][0][key] == pytest.approx(value)
+
+    timing = log["history"][0]
+    assert 0 < timing["epoch_seconds"] <= timing["elapsed_seconds"]
+    assert timing["eta_seconds"] == 0.0  # the only epoch is done
+    assert "eta=0:00:00" in capsys.readouterr().out
