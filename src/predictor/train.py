@@ -21,6 +21,7 @@ import torch
 from torch import Tensor, nn
 from torch.utils.data import DataLoader
 
+from src.data.splits import DEFAULT_VAL_FINAL_CSV, val_final_overlap
 from src.predictor.dataset import AV2MotionDataset
 from src.predictor.hivt_lite import HiVTLite, HiVTLiteLoss
 from src.predictor.timing import estimate_remaining, format_duration
@@ -44,6 +45,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--val-csv",
         type=Path,
         help="CSV with a scenario_id column; validate on those scenarios only",
+    )
+    parser.add_argument(
+        "--val-final-csv",
+        type=Path,
+        default=DEFAULT_VAL_FINAL_CSV,
+        help="locked final split; validating on any of its scenarios is refused",
+    )
+    parser.add_argument(
+        "--allow-val-final",
+        action="store_true",
+        help="validate even if the validation set overlaps val_final (recorded in metrics.json)",
     )
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch-size", type=int, default=64)
@@ -94,6 +106,27 @@ def read_scenario_ids(csv_path: Path) -> list[str]:
     if not ids:
         raise ValueError(f"{csv_path} lists no scenarios")
     return ids
+
+
+def check_validation_split(
+    val_set: AV2MotionDataset, val_final_csv: Path, allow_val_final: bool = False
+) -> None:
+    """Refuse to validate on scenarios of the locked ``val_final`` split.
+
+    Does nothing when ``val_final_csv`` does not exist. With ``allow_val_final``
+    the overlap is only reported; the flag itself is saved in ``metrics.json``.
+    """
+    ids = [path.stem.removeprefix("scenario_") for path in val_set.files]
+    shared = val_final_overlap(ids, val_final_csv)
+    if not shared:
+        return
+    message = (
+        f"{len(shared)} of {len(ids)} validation scenarios are in the locked split "
+        f"{val_final_csv}, for example {min(shared)}. Pass --val-csv splits/val_dev.csv"
+    )
+    if not allow_val_final:
+        raise ValueError(message + ", or --allow-val-final to override.")
+    print(f"WARNING: {message}; continuing because of --allow-val-final.")
 
 
 def compute_forecasting_metrics(
@@ -229,6 +262,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     val_set = AV2MotionDataset(
         args.val_dir, scenario_ids=val_ids, max_scenarios=args.max_val_scenarios
     )
+    check_validation_split(val_set, args.val_final_csv, args.allow_val_final)
     print(f"device={device} amp={amp} train={len(train_set)} val={len(val_set)}")
 
     loader_kwargs = {
