@@ -34,6 +34,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--train-dir", type=Path, default=Path("dataset/train"))
     parser.add_argument("--val-dir", type=Path, default=Path("dataset/val"))
     parser.add_argument(
+        "--train-csv",
+        type=Path,
+        help="CSV with a scenario_id column; train on those scenarios only",
+    )
+    parser.add_argument(
         "--val-csv",
         type=Path,
         help="CSV with a scenario_id column; validate on those scenarios only",
@@ -215,7 +220,10 @@ def main(argv: Sequence[str] | None = None) -> None:
             amp = "off"
 
     val_ids = read_scenario_ids(args.val_csv) if args.val_csv else None
-    train_set = AV2MotionDataset(args.train_dir, max_scenarios=args.max_train_scenarios)
+    train_ids = read_scenario_ids(args.train_csv) if args.train_csv else None
+    train_set = AV2MotionDataset(
+        args.train_dir, scenario_ids=train_ids, max_scenarios=args.max_train_scenarios
+    )
     val_set = AV2MotionDataset(
         args.val_dir, scenario_ids=val_ids, max_scenarios=args.max_val_scenarios
     )

@@ -12,7 +12,15 @@ K tubes covers a new scenario with probability at least ``1 - alpha``.
 
 That guarantee is marginal (an average over scenarios, not per scenario) and
 needs calibration and deployment scenarios to be exchangeable. Do not calibrate
-on scenarios used to train the model or to select its checkpoint.
+on scenarios used to train the model or to select its checkpoint. To hold some of
+the train split out for calibration, run this once from the repository root and
+train on the first file only::
+
+    python -m src.uncertainty.sugeno_cp --train-dir dataset/train --out-dir splits
+    python -m src.predictor.train --train-csv splits/train_fit.csv
+
+Then build the calibration set with ``AV2MotionDataset("dataset/train",
+scenario_ids=read_scenario_ids("splits/train_calibration.csv"))``.
 
 Usage::
 
@@ -30,8 +38,13 @@ All functions accept NumPy arrays or torch tensors and return NumPy arrays.
 
 from __future__ import annotations
 
+import argparse
+import csv
+import hashlib
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
@@ -194,3 +207,55 @@ class SugenoConformalCalibrator:
         if self.quantile is None:
             raise RuntimeError("call calibrate() before radii()")
         return self.quantile * self.tube_scale(pred, agent_hist, agent_hist_mask)
+
+
+def split_train_scenarios(
+    scenario_ids: Iterable[str], calibration_fraction: float = 0.1, seed: int = 42
+) -> tuple[list[str], list[str]]:
+    """Split scenario ids into disjoint, sorted (fit, calibration) lists.
+
+    Each id is assigned by hashing it with the seed, independently of the other
+    ids, so adding or removing scenarios never moves one to the other side. The
+    calibration share is therefore only approximately ``calibration_fraction``.
+    """
+    if not 0.0 < calibration_fraction < 1.0:
+        raise ValueError("calibration_fraction must be between 0 and 1")
+    fit, calibration = [], []
+    for scenario_id in sorted(set(scenario_ids)):
+        digest = hashlib.sha256(f"{seed}:{scenario_id}".encode()).digest()
+        held_out = int.from_bytes(digest[:8], "big") / 2**64 < calibration_fraction
+        (calibration if held_out else fit).append(scenario_id)
+    return fit, calibration
+
+
+def list_scenario_ids(split_dir: str | Path) -> list[str]:
+    """Ids of the ``scenario_<id>.parquet`` files in an AV2 split, from names only."""
+    root = Path(split_dir)
+    files = [*root.glob("scenario_*.parquet"), *root.glob("*/scenario_*.parquet")]
+    if not files:
+        raise FileNotFoundError(f"no scenario Parquet files in {root}")
+    return sorted(path.stem.removeprefix("scenario_") for path in files)
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Hold out train scenarios for calibration.")
+    parser.add_argument("--train-dir", type=Path, default=Path("dataset/train"))
+    parser.add_argument("--out-dir", type=Path, default=Path("splits"))
+    parser.add_argument("--calibration-fraction", type=float, default=0.1)
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args(argv)
+
+    fit, calibration = split_train_scenarios(
+        list_scenario_ids(args.train_dir), args.calibration_fraction, args.seed
+    )
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    for name, ids in (("train_fit.csv", fit), ("train_calibration.csv", calibration)):
+        with open(args.out_dir / name, "w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["scenario_id"])
+            writer.writerows([scenario_id] for scenario_id in ids)
+        print(f"{args.out_dir / name}: {len(ids)} scenarios")
+
+
+if __name__ == "__main__":
+    main()

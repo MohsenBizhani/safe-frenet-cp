@@ -3,11 +3,9 @@
 All Cartesian inputs (ego state, reference line, predicted trajectories) must be
 in one frame. HiVT-Lite predicts in the focal agent's frame at ``t = 49``.
 
-The C++ planner has no time dimension: an obstacle blocks its (s, d) area for the
-whole horizon. A predicted path is therefore blocked everywhere at once. That
-errs on the side of caution, and is very restrictive for moving traffic: a car
-driving ahead blocks the lane, and a car following the ego can make every plan
-infeasible.
+Each ``ObstacleBox`` is active only in its time window on the planner timeline,
+where t = 0 is the ego state given to ``plan``. Predictions must start from the
+same instant. Nothing is assumed about an agent after its last predicted step.
 """
 
 from __future__ import annotations
@@ -99,17 +97,24 @@ class FrenetPlannerWrapper:
         half_length: float = 4.7,
         half_width: float = 2.0,
         window: int = 5,
+        dt: float = 0.1,
     ) -> list:
-        """Turn one agent's predicted modes into ``ObstacleBox`` objects.
+        """Turn one agent's predicted modes into time-windowed ``ObstacleBox`` objects.
 
         Args:
-            loc: [K, T, 2] predicted positions.
+            loc: [K, T, 2] predicted positions; step i is at time ``(i + 1) * dt``.
             radii: [K, T] calibrated radii for the same points.
             half_length, half_width: half the ego size plus half the agent size,
                 since the planner treats the ego as a point. The defaults fit two
                 cars of 4.7 m x 2.0 m aligned with the reference; use
                 ``half_length`` for both if the agent may cross the road.
-            window: consecutive steps merged into one enclosing box.
+            window: steps covered by one box. 1 gives a box per step; larger values
+                give fewer, more conservative boxes.
+            dt: seconds between predicted steps.
+
+        Consecutive boxes share their boundary step, so the motion between steps
+        is covered. The interval before the first step is covered by extending
+        the first two steps back to t = 0 at constant velocity.
 
         Every mode is kept: dropping one would void the coverage guarantee.
         Points too far from the reference to reach the ego are skipped.
@@ -122,19 +127,37 @@ class FrenetPlannerWrapper:
             raise ValueError("loc and radii must be finite")
         if window < 1:
             raise ValueError("window must be at least 1")
+        if not dt > 0:
+            raise ValueError("dt must be positive")
+        if loc.shape[1] == 0:
+            return []
+
+        # Prepend the state at t = 0, so that index i is at time i * dt.
+        first = 2 * loc[:, :1] - loc[:, 1:2] if loc.shape[1] > 1 else loc[:, :1]
+        loc = np.concatenate([first, loc], axis=1)
+        radii = np.concatenate([radii[:, :1], radii], axis=1)
 
         boxes = []
         for mode, mode_radii in zip(loc, radii):
-            for begin in range(0, len(mode), window):
-                points = mode[begin : begin + window]
-                radius = float(mode_radii[begin : begin + window].max())
+            for begin in range(0, len(mode) - 1, window):
+                end = min(begin + window, len(mode) - 1)  # inclusive
+                points = mode[begin : end + 1]
+                radius = float(mode_radii[begin : end + 1].max())
                 reach = MAX_LATERAL_OFFSET_M + radius + np.hypot(half_length, half_width)
                 points = points[_distance_to_reference(points, self.reference) <= reach]
                 if len(points):
-                    boxes.append(self._box(points, half_length, half_width, radius))
+                    times = (begin * dt, end * dt)
+                    boxes.append(self._box(points, half_length, half_width, radius, times))
         return boxes
 
-    def _box(self, points: np.ndarray, half_length: float, half_width: float, radius: float):
+    def _box(
+        self,
+        points: np.ndarray,
+        half_length: float,
+        half_width: float,
+        radius: float,
+        times: tuple[float, float],
+    ):
         s_low, s_high, d_low, d_high = [], [], [], []
         for x, y in points:
             state = self.module.State2D(float(x), float(y), 0.0, 0.0)
@@ -153,6 +176,7 @@ class FrenetPlannerWrapper:
             0.5 * (max(s_high) - min(s_low)) + half_length,
             0.5 * (max(d_high) - min(d_low)) + half_width,
             radius,
+            *times,
         )
 
     def to_frenet(self, state):

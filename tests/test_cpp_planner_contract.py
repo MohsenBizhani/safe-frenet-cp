@@ -20,7 +20,7 @@ FILES = [
 FIELDS = {
     "State2D": ["x", "y", "yaw", "v"],
     "FrenetPoint": ["s", "d", "ds", "dds", "kappa", "dd"],
-    "ObstacleBox": ["s", "d", "half_s", "half_d", "radius"],
+    "ObstacleBox": ["s", "d", "half_s", "half_d", "radius", "t_start", "t_end"],
     "PlannerConfig": ["horizon", "dt", "n_candidates", "slack_weight", "max_iter", "seed"],
     "PlanResult": ["best_trajectory", "cost", "slack_violation", "feasible"],
 }
@@ -81,6 +81,15 @@ def test_functions_are_declared_defined_and_exported(function):
 def test_config_defaults():
     defaults = {key: float(value) for key, value in _members("PlannerConfig").items()}
     assert defaults == CONFIG_DEFAULTS
+
+
+def test_obstacle_time_window_defaults_to_full_horizon():
+    members = _members("ObstacleBox")
+    assert float(members["t_start"]) == 0.0
+    assert members["t_end"] == "std::numeric_limits<double>::infinity()"
+    bindings = _source("src/bindings.cpp")
+    for field in FIELDS["ObstacleBox"]:
+        assert f'"{field}"_a = box.{field}' in bindings
 
 
 def test_bindings_take_config_defaults_from_cpp():

@@ -1,4 +1,5 @@
 // Dependency-free smoke test. Checks do not use assert() so they survive NDEBUG.
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -102,6 +103,34 @@ int main() {
         braked = braked && p.ds <= 10.0 + 1e-6;
     }
     check(!crash.feasible && braked, "unavoidable collision does not speed up");
+
+    // A wall that is gone before the ego arrives, or appears after the horizon,
+    // does not affect the nominal plan (8 m/s reaches s = 25 at about t = 3 s).
+    for (const auto& window : {std::array<double, 2>{0.0, 1.0}, std::array<double, 2>{7.0, 9.0}}) {
+        const PlanResult clear = plan_slack_aware_sa(
+            start, {{25.0, 0.0, 1.0, 6.0, 1.0, window[0], window[1]}}, config);
+        check(clear.feasible && near(clear.cost, 0.0), "inactive window is ignored");
+    }
+    // The same wall present while the ego would cross it forces a reaction.
+    const PlanResult timed =
+        plan_slack_aware_sa(start, {{25.0, 0.0, 1.0, 6.0, 1.0, 2.0, 4.0}}, config);
+    check(timed.cost > 0.0, "overlapping window changes the plan");
+    // Overlap cannot be avoided when the ego starts inside an active box.
+    const PlanResult now =
+        plan_slack_aware_sa(start, {{0.0, 0.0, 1.0, 6.0, 0.5, 0.0, 0.0}}, config);
+    check(!now.feasible && now.slack_violation > 0.0, "active window reports slack");
+    // A window shorter than dt, between two samples, is still seen.
+    const PlanResult blink =
+        plan_slack_aware_sa(start, {{24.4, 0.0, 0.1, 100.0, 0.1, 3.04, 3.06}}, config);
+    check(blink.cost > 0.0, "short window is not skipped");
+
+    threw = false;
+    try {
+        plan_slack_aware_sa(start, {{25.0, 0.0, 1.0, 1.0, 1.0, 2.0, 1.0}}, config);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    check(threw, "reversed time window is rejected");
 
     // Starting inside an obstacle cannot be feasible.
     const PlanResult stuck =

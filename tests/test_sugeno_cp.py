@@ -1,3 +1,4 @@
+import itertools
 import sys
 from collections import namedtuple
 from pathlib import Path
@@ -14,6 +15,9 @@ from src.uncertainty.sugeno_cp import (
     SugenoWeighting,
     conformal_quantile,
     context_features,
+    list_scenario_ids,
+    main,
+    split_train_scenarios,
 )
 
 MODES, STEPS = 6, 60
@@ -128,7 +132,7 @@ def test_sugeno_weight_is_monotone_in_every_cue():
     assert weight.min() == pytest.approx(1.0) and weight.max() == pytest.approx(2.0)
 
 
-Box = namedtuple("Box", "s d half_s half_d radius")
+Box = namedtuple("Box", "s d half_s half_d radius t_start t_end")
 
 
 def _fake_module():
@@ -162,7 +166,7 @@ def test_plan_converts_states_and_passes_metadata_through():
     wrapper = FrenetPlannerWrapper(np.array([[0, 0], [100, 0]], dtype=np.int32), module=module)
     assert wrapper.reference.dtype == np.float64 and wrapper.reference.flags.c_contiguous
 
-    boxes = [Box(1.0, 2.0, 3.0, 4.0, 5.0)]
+    boxes = [Box(1.0, 2.0, 3.0, 4.0, 5.0, 0.0, 6.0)]
     for ego in ((4.0, 1.0, 0.0, 3.0), module.State2D(4.0, 1.0, 0.0, 3.0)):
         out = wrapper.plan(ego, boxes)
         assert calls["obstacles"] is boxes and calls["config"] == "default config"
@@ -180,8 +184,57 @@ def test_prediction_to_boxes():
     boxes = wrapper.obstacles_from_prediction(np.stack([near, far]), radii, window=5)
 
     assert len(boxes) == 2
-    assert boxes[0] == pytest.approx((22.0, 0.0, 2.0 + 4.7, 2.0, 0.5))
-    assert boxes[1] == pytest.approx((27.0, 0.0, 2.0 + 4.7, 2.0, 1.0))
+    # x = 19 at t = 0 (extrapolated); neighbors share the step at t = 0.5 s.
+    assert boxes[0] == pytest.approx((21.5, 0.0, 2.5 + 4.7, 2.0, 0.5, 0.0, 0.5))
+    assert boxes[1] == pytest.approx((26.5, 0.0, 2.5 + 4.7, 2.0, 1.0, 0.5, 1.0))
+
+
+@pytest.mark.parametrize("window", [1, 5, 7, 100])
+def test_box_windows_cover_the_timeline_without_gaps(window):
+    wrapper = FrenetPlannerWrapper([[0.0, 0.0], [100.0, 0.0]], module=_fake_module())
+    loc = np.stack([np.linspace(11.0, 70.0, STEPS), np.zeros(STEPS)], axis=1)[None]
+    boxes = wrapper.obstacles_from_prediction(loc, np.ones((1, STEPS)), window=window)
+
+    assert len(boxes) == -(-STEPS // window)
+    assert boxes[0].t_start == 0.0 and boxes[-1].t_end == pytest.approx(6.0)
+    for before, after in itertools.pairwise(boxes):
+        assert before.t_end == pytest.approx(after.t_start)
+    for step, x in enumerate(loc[0, :, 0]):
+        time = (step + 1) * 0.1
+        assert any(
+            box.t_start - 1e-9 <= time <= box.t_end + 1e-9 and abs(x - box.s) <= box.half_s
+            for box in boxes
+        )
+
+
+def test_train_split_is_disjoint_complete_and_stable():
+    ids = [f"scenario-{i}" for i in range(2000)]
+    fit, calibration = split_train_scenarios(ids, calibration_fraction=0.2)
+    assert not set(fit) & set(calibration)
+    assert sorted(fit + calibration) == sorted(ids)
+    assert len(calibration) / len(ids) == pytest.approx(0.2, abs=0.04)
+    assert split_train_scenarios(reversed(ids), 0.2) == (fit, calibration)
+    # A subset keeps every id on the same side.
+    sub_fit, sub_calibration = split_train_scenarios(ids[:500], 0.2)
+    assert set(sub_fit) <= set(fit) and set(sub_calibration) <= set(calibration)
+
+
+def test_split_cli_on_a_train_layout(tmp_path):
+    ids = [f"id{i:03d}" for i in range(100)]
+    for scenario_id in ids:
+        folder = tmp_path / "train" / scenario_id
+        folder.mkdir(parents=True)
+        (folder / f"scenario_{scenario_id}.parquet").touch()  # only names are read
+    assert list_scenario_ids(tmp_path / "train") == ids
+
+    main([f"--train-dir={tmp_path / 'train'}", f"--out-dir={tmp_path / 'splits'}"])
+    written = [
+        (tmp_path / "splits" / name).read_text(encoding="utf-8").split()
+        for name in ("train_fit.csv", "train_calibration.csv")
+    ]
+    assert all(lines[0] == "scenario_id" for lines in written)
+    assert sorted(written[0][1:] + written[1][1:]) == ids
+    assert not set(written[0][1:]) & set(written[1][1:])
 
 
 @pytest.fixture
@@ -223,3 +276,30 @@ def test_planner_reports_slack_for_oversized_tube(planner_wrapper):
     larger = _plan_around_parked_agent(planner_wrapper, radius=80.0)
     assert not large.feasible and not larger.feasible
     assert 0.0 < large.slack_violation < larger.slack_violation
+
+
+def _wall(wrapper, t_start: float, t_end: float):
+    """A box across the whole road, 25 m ahead of an ego starting at x = 0."""
+    s = wrapper.to_frenet((25.0, 0.0, 0.0, 0.0)).s
+    return wrapper.module.ObstacleBox(s, 0.0, 1.0, 6.0, 1.0, t_start, t_end)
+
+
+@pytest.mark.parametrize("window", [(0.0, 1.0), (7.0, 9.0)])
+def test_non_overlapping_window_does_not_affect_the_plan(planner_wrapper, window):
+    # At 10 m/s the ego is inside the box's reach from about t = 2.3 s to 2.7 s.
+    out = planner_wrapper.plan((0.0, 0.0, 0.0, 10.0), [_wall(planner_wrapper, *window)])
+    assert out.feasible and out.slack_violation == 0.0
+    np.testing.assert_allclose(out.trajectory[-1, :2], [60.0, 0.0], atol=1e-6)
+
+
+def test_overlapping_window_triggers_avoidance(planner_wrapper):
+    out = planner_wrapper.plan((0.0, 0.0, 0.0, 10.0), [_wall(planner_wrapper, 0.0, 6.0)])
+    assert out.feasible
+    assert out.trajectory[:, 0].max() < 23.0
+
+
+def test_active_window_around_the_ego_reports_slack(planner_wrapper):
+    s = planner_wrapper.to_frenet((0.0, 0.0, 0.0, 0.0)).s
+    box = planner_wrapper.module.ObstacleBox(s, 0.0, 1.0, 6.0, 0.5, 0.0, 0.5)
+    out = planner_wrapper.plan((0.0, 0.0, 0.0, 10.0), [box])
+    assert not out.feasible and out.slack_violation > 0.0
