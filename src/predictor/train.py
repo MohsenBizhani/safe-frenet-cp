@@ -1,8 +1,19 @@
-"""Train and validate HiVT-Lite on Argoverse 2.
+"""Train and validate HiVT-Lite on Argoverse 2, resumably.
 
 Run from the repository root::
 
     python -m src.predictor.train --amp bf16
+
+With the memory-mapped cache (``python -m src.data.build_cache``) and the daily
+14:00–16:00 power outage in mind::
+
+    python -m src.predictor.train --cache-dir cache --amp bf16 --save-dir runs/x ^
+        --resume auto --stop-at 13:40 --checkpoint-minutes 20
+
+``--resume auto`` continues from ``<save-dir>/last.pt`` (or ``last.prev.pt``) if one
+exists and starts fresh otherwise, so the same command can be rerun every day.
+Exit codes: 0 training finished, 3 stopped by ``--max-hours`` / ``--stop-at`` (rerun
+the same command), anything else is an error.
 """
 
 from __future__ import annotations
@@ -11,9 +22,13 @@ import argparse
 import csv
 import json
 import math
+import os
 import random
+import subprocess
+import sys
 import time
 from collections.abc import Sequence
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -21,15 +36,50 @@ import torch
 from torch import Tensor, nn
 from torch.utils.data import DataLoader
 
+from src.data.cache_schema import HIVT_LITE_FIELDS
+from src.data.cached_dataset import CachedSceneDataset, ResumableBatchSampler, identity_collate
 from src.data.splits import DEFAULT_VAL_FINAL_CSV, val_final_overlap
 from src.predictor.dataset import AV2MotionDataset
 from src.predictor.hivt_lite import HiVTLite, HiVTLiteLoss
 from src.predictor.timing import estimate_remaining, format_duration
+from src.runtime.checkpoint import (
+    CheckpointError,
+    capture_rng_state,
+    check_resume_compatible,
+    config_hash,
+    load_checkpoint,
+    prev_path,
+    restore_rng_state,
+    save_checkpoint,
+)
+from src.runtime.timing import TimingLog, memory_snapshot, utc_timestamp
+from src.uncertainty.sugeno_cp import SugenoWeighting
 
 MISS_THRESHOLD_M = 2.0
 MAX_GRAD_NORM = 5.0
 CHECKPOINT_NAME = "best_hivt_lite.pt"
+FINAL_NAME = "final.pt"
+RESUME_NAME = "last.pt"
 METRICS_NAME = "metrics.json"
+TIMING_NAME = "timing.jsonl"
+EXIT_STOPPED = 3
+SUMMARY_EVERY_STEPS = 200
+STOP_MARGIN_SECONDS = 30.0
+# Flags that control how a run is executed, not what it computes. They may change
+# between a stop and a resume without changing the config hash.
+_EXECUTION_ONLY = frozenset(
+    {
+        "resume",
+        "allow_config_change",
+        "max_hours",
+        "stop_at",
+        "checkpoint_minutes",
+        "max_steps_this_run",
+        "num_workers",
+        "timing_every",
+        "save_dir",
+    }
+)
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -57,9 +107,34 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="validate even if the validation set overlaps val_final (recorded in metrics.json)",
     )
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        help="read the memory-mapped cache instead of Parquet (src.data.build_cache)",
+    )
+    parser.add_argument("--train-split", default="train_fit", help="cache split for training")
+    parser.add_argument("--val-split", default="val_dev", help="cache split for validation")
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument(
+        "--lr-schedule",
+        choices=("epoch", "step"),
+        default="epoch",
+        help="epoch: cosine constant within each epoch (the original schedule); "
+        "step: per-step linear warm-up then cosine",
+    )
+    parser.add_argument("--warmup-epochs", type=float, default=0.0)
+    parser.add_argument(
+        "--min-lr-ratio", type=float, default=0.0, help="final lr / peak lr for --lr-schedule step"
+    )
+    parser.add_argument(
+        "--select",
+        choices=("best_val", "last"),
+        default="best_val",
+        help=f"best_val writes {CHECKPOINT_NAME} at the best val minFDE6; "
+        f"last writes {FINAL_NAME} after the last epoch",
+    )
     parser.add_argument("--max-train-scenarios", type=int)
     parser.add_argument("--max-val-scenarios", type=int)
     parser.add_argument("--num-workers", type=int, default=4)
@@ -75,12 +150,32 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--save-dir",
         type=Path,
         default=Path("checkpoints"),
-        help="files from an earlier run in this directory are overwritten",
+        help="files from an earlier run in this directory are overwritten unless resuming",
     )
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--resume",
+        default="none",
+        help="'none', 'auto' (continue from <save-dir>/last.pt if present) or a checkpoint path",
+    )
+    parser.add_argument("--allow-config-change", action="store_true")
+    parser.add_argument("--max-hours", type=float, help="checkpoint and exit 3 before this")
+    parser.add_argument("--stop-at", help="local time HH:MM; checkpoint and exit 3 before it")
+    parser.add_argument("--checkpoint-minutes", type=float, default=20.0)
+    parser.add_argument(
+        "--timing-every", type=int, default=50, help="time GPU substages every N steps"
+    )
+    parser.add_argument("--max-steps-this-run", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
-    for name in ("epochs", "batch_size", "max_train_scenarios", "max_val_scenarios"):
+    for name in (
+        "epochs",
+        "batch_size",
+        "max_train_scenarios",
+        "max_val_scenarios",
+        "timing_every",
+        "max_steps_this_run",
+    ):
         value = getattr(args, name)
         if value is not None and value < 1:
             parser.error(f"--{name.replace('_', '-')} must be at least 1")
@@ -88,6 +183,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--num-workers must not be negative")
     if args.lr <= 0:
         parser.error("--lr must be positive")
+    if args.warmup_epochs < 0 or not 0.0 <= args.min_lr_ratio <= 1.0:
+        parser.error("--warmup-epochs must be >= 0 and --min-lr-ratio in [0, 1]")
+    if args.max_hours is not None and args.max_hours <= 0:
+        parser.error("--max-hours must be positive")
+    if args.checkpoint_minutes <= 0:
+        parser.error("--checkpoint-minutes must be positive")
+    if args.stop_at is not None:
+        try:
+            datetime.strptime(args.stop_at, "%H:%M")
+        except ValueError:
+            parser.error("--stop-at must be HH:MM (24-hour local time)")
     return args
 
 
@@ -108,15 +214,20 @@ def read_scenario_ids(csv_path: Path) -> list[str]:
     return ids
 
 
-def check_validation_split(
-    val_set: AV2MotionDataset, val_final_csv: Path, allow_val_final: bool = False
-) -> None:
+def _dataset_ids(dataset) -> list[str]:
+    if hasattr(dataset, "scenario_ids"):
+        return dataset.scenario_ids()
+    return [path.stem.removeprefix("scenario_") for path in dataset.files]
+
+
+def check_validation_split(val_set, val_final_csv: Path, allow_val_final: bool = False) -> None:
     """Refuse to validate on scenarios of the locked ``val_final`` split.
 
-    Does nothing when ``val_final_csv`` does not exist. With ``allow_val_final``
-    the overlap is only reported; the flag itself is saved in ``metrics.json``.
+    ``val_set`` is an ``AV2MotionDataset`` (or anything with ``files``) or a
+    ``CachedSceneDataset``. Does nothing when ``val_final_csv`` does not exist. With
+    ``allow_val_final`` the overlap is only reported; the flag is saved in ``metrics.json``.
     """
-    ids = [path.stem.removeprefix("scenario_") for path in val_set.files]
+    ids = _dataset_ids(val_set)
     shared = val_final_overlap(ids, val_final_csv)
     if not shared:
         return
@@ -174,47 +285,6 @@ def _autocast(device: torch.device, amp: str) -> torch.amp.autocast:
     return torch.amp.autocast(device.type, dtype=dtype, enabled=amp != "off")
 
 
-def train_one_epoch(
-    model: nn.Module,
-    loader: DataLoader,
-    criterion: HiVTLiteLoss,
-    optimizer: torch.optim.Optimizer,
-    scaler: torch.amp.GradScaler,
-    device: torch.device,
-    amp: str,
-) -> dict[str, float]:
-    """Return the loss terms averaged over scenarios that have a future."""
-    model.train()
-    totals = {"loss": 0.0, "reg_loss": 0.0, "cls_loss": 0.0}
-    num_scenarios = 0
-    for batch in loader:
-        batch = _to_device(batch, device)
-        count = int(batch["focal_fut_mask"].any(dim=1).sum())
-        if count == 0:
-            continue
-
-        optimizer.zero_grad(set_to_none=True)
-        with _autocast(device, amp):
-            pred = model(batch["agent_hist"], batch["agent_hist_mask"])
-            losses = criterion(pred, batch["focal_fut"], batch["focal_fut_mask"])
-        if not torch.isfinite(losses["loss"]):
-            raise FloatingPointError("training loss is not finite; try --amp bf16 or --amp off")
-
-        scaler.scale(losses["loss"]).backward()
-        scaler.unscale_(optimizer)  # so that clipping sees the true gradient norm
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=MAX_GRAD_NORM)
-        scaler.step(optimizer)
-        scaler.update()
-
-        for key in totals:
-            totals[key] += losses[key].item() * count
-        num_scenarios += count
-
-    if num_scenarios == 0:
-        raise RuntimeError("no training scenario has a valid future step")
-    return {key: value / num_scenarios for key, value in totals.items()}
-
-
 @torch.no_grad()
 def evaluate(
     model: nn.Module, loader: DataLoader, device: torch.device, amp: str
@@ -242,8 +312,130 @@ def evaluate(
     }
 
 
-def main(argv: Sequence[str] | None = None) -> None:
+# -- schedule and time limits -----------------------------------------------------
+
+
+def lr_factor(args: argparse.Namespace, epoch: int, batch: int, batches_per_epoch: int) -> float:
+    """Learning-rate multiplier for ``batch`` (0-based) of ``epoch`` (1-based).
+
+    ``epoch`` reproduces the original ``CosineAnnealingLR(T_max=epochs)`` stepped once
+    per epoch. Both schedules depend only on the position, so a resumed run gets
+    exactly the same learning rates.
+    """
+    if args.lr_schedule == "epoch":
+        return 0.5 * (1.0 + math.cos(math.pi * (epoch - 1) / args.epochs))
+    total = args.epochs * batches_per_epoch
+    position = (epoch - 1) * batches_per_epoch + batch
+    warmup = args.warmup_epochs * batches_per_epoch
+    if position < warmup:
+        return (position + 1) / warmup
+    progress = (position - warmup) / max(total - warmup - 1, 1)  # the last step reaches floor
+    floor = args.min_lr_ratio
+    return floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * min(progress, 1.0)))
+
+
+def compute_deadline(
+    max_hours: float | None, stop_at: str | None, start: float, now: datetime | None = None
+) -> float | None:
+    """The earliest stop time as a ``time.perf_counter`` value, or None.
+
+    ``stop_at`` is the next occurrence of that local wall-clock time (today if it
+    is still ahead, otherwise tomorrow).
+    """
+    deadlines = []
+    if max_hours is not None:
+        deadlines.append(start + max_hours * 3600.0)
+    if stop_at is not None:
+        now = now or datetime.now()
+        clock = datetime.strptime(stop_at, "%H:%M")
+        target = now.replace(hour=clock.hour, minute=clock.minute, second=0, microsecond=0)
+        if target <= now:
+            target += timedelta(days=1)
+        deadlines.append(start + (target - now).total_seconds())
+    return min(deadlines) if deadlines else None
+
+
+def _git_commit() -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+            cwd=Path(__file__).resolve().parent,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return result.stdout.strip() or None
+
+
+def _write_json_atomic(path: Path, obj) -> None:
+    tmp_path = path.with_name(path.name + ".tmp")
+    tmp_path.write_text(json.dumps(obj, indent=2), encoding="utf-8")
+    tmp_path.replace(path)
+
+
+# -- data ---------------------------------------------------------------------------
+
+
+def build_datasets(args: argparse.Namespace):
+    """Train and validation datasets plus the cache manifest hash (None for Parquet)."""
+    if args.cache_dir is None:
+        val_ids = read_scenario_ids(args.val_csv) if args.val_csv else None
+        train_ids = read_scenario_ids(args.train_csv) if args.train_csv else None
+        train_set = AV2MotionDataset(
+            args.train_dir, scenario_ids=train_ids, max_scenarios=args.max_train_scenarios
+        )
+        val_set = AV2MotionDataset(
+            args.val_dir, scenario_ids=val_ids, max_scenarios=args.max_val_scenarios
+        )
+        return train_set, val_set, None
+
+    train_set = CachedSceneDataset(args.cache_dir, args.train_split, fields=HIVT_LITE_FIELDS)
+    val_set = CachedSceneDataset(args.cache_dir, args.val_split, fields=HIVT_LITE_FIELDS)
+    ids_csv = Path(train_set.manifest["ids_csv"])
+    if args.train_csv is None:
+        # Recorded in metrics.json, where eval_sugeno_cp.py checks the training split.
+        args.train_csv = ids_csv
+    elif read_scenario_ids(args.train_csv) != train_set.scenario_ids():
+        raise ValueError(f"--train-csv {args.train_csv} does not match cache split {ids_csv}")
+    if args.val_csv is not None and read_scenario_ids(args.val_csv) != val_set.scenario_ids():
+        raise ValueError(f"--val-csv {args.val_csv} does not match cache split {args.val_split}")
+    cache_hash = config_hash({"train": train_set.manifest_sha256, "val": val_set.manifest_sha256})
+    return train_set, val_set, cache_hash
+
+
+def _rows(dataset, limit: int | None) -> int | list[int]:
+    if limit is None or limit >= len(dataset):
+        return len(dataset)
+    return list(range(limit))
+
+
+def build_loader(dataset, sampler: ResumableBatchSampler, args, device) -> DataLoader:
+    cached = isinstance(dataset, CachedSceneDataset)
+    return DataLoader(
+        dataset,
+        batch_sampler=sampler,
+        collate_fn=identity_collate if cached else None,
+        num_workers=args.num_workers,
+        pin_memory=device.type == "cuda",
+        persistent_workers=args.num_workers > 0,
+        # A private generator: creating an iterator must not consume the global RNG,
+        # or a resumed run would diverge from an uninterrupted one.
+        generator=torch.Generator().manual_seed(args.seed),
+    )
+
+
+# -- training -----------------------------------------------------------------------
+
+
+class _Stop(Exception):
+    """Raised inside the epoch loop when the time or step limit is reached."""
+
+
+def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
+    process_start = time.perf_counter()
     set_seed(args.seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -254,95 +446,310 @@ def main(argv: Sequence[str] | None = None) -> None:
             print("Mixed precision is disabled on CPU.")
             amp = "off"
 
-    val_ids = read_scenario_ids(args.val_csv) if args.val_csv else None
-    train_ids = read_scenario_ids(args.train_csv) if args.train_csv else None
-    train_set = AV2MotionDataset(
-        args.train_dir, scenario_ids=train_ids, max_scenarios=args.max_train_scenarios
-    )
-    val_set = AV2MotionDataset(
-        args.val_dir, scenario_ids=val_ids, max_scenarios=args.max_val_scenarios
-    )
+    train_set, val_set, cache_hash = build_datasets(args)
     check_validation_split(val_set, args.val_final_csv, args.allow_val_final)
-    print(f"device={device} amp={amp} train={len(train_set)} val={len(val_set)}")
-
-    loader_kwargs = {
-        "batch_size": args.batch_size,
-        "num_workers": args.num_workers,
-        "pin_memory": device.type == "cuda",
-        "persistent_workers": args.num_workers > 0,
-    }
-    train_loader = DataLoader(
-        train_set,
-        shuffle=True,
-        generator=torch.Generator().manual_seed(args.seed),
-        **loader_kwargs,
+    train_sampler = ResumableBatchSampler(
+        _rows(train_set, args.max_train_scenarios), args.batch_size, seed=args.seed
     )
-    val_loader = DataLoader(val_set, shuffle=False, **loader_kwargs)
+    val_sampler = ResumableBatchSampler(
+        _rows(val_set, args.max_val_scenarios), args.batch_size, shuffle=False
+    )
+    train_loader = build_loader(train_set, train_sampler, args, device)
+    val_loader = build_loader(val_set, val_sampler, args, device)
+    batches_per_epoch = train_sampler.batches_per_epoch()
+    print(
+        f"pid={os.getpid()} device={device} amp={amp} train={len(train_sampler.rows)} "
+        f"val={len(val_sampler.rows)} cache={'on' if cache_hash else 'off'}"
+    )
 
     model = HiVTLite().to(device)
     criterion = HiVTLiteLoss()
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
     # Loss scaling is only needed for fp16.
     scaler = torch.amp.GradScaler(device.type, enabled=amp == "fp16")
 
     args.save_dir.mkdir(parents=True, exist_ok=True)
     config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
-    log = {"args": config, "device": device.type, "amp": amp, "history": []}
-    best_fde = math.inf
+    run_hash = config_hash({k: v for k, v in config.items() if k not in _EXECUTION_ONLY})
+    log = {"args": config, "device": device.type, "amp": amp, "history": [], "sessions": []}
 
-    training_start = time.perf_counter()
-    for epoch in range(1, args.epochs + 1):
-        epoch_start = time.perf_counter()
-        lr = optimizer.param_groups[0]["lr"]
-        train_losses = train_one_epoch(
-            model, train_loader, criterion, optimizer, scaler, device, amp
-        )
-        val_metrics = evaluate(model, val_loader, device, amp)
-        scheduler.step()
+    progress = {
+        "epoch": 1,
+        "next_batch": 0,
+        "global_step": 0,
+        "best_fde": math.inf,
+        "epoch_totals": {"loss": 0.0, "reg_loss": 0.0, "cls_loss": 0.0},
+        "epoch_scenarios": 0,
+        "epoch_seconds": 0.0,
+        "train_seconds": 0.0,
+    }
+    resumed_from = _maybe_resume(
+        args, model, optimizer, scaler, progress, log, run_hash, cache_hash
+    )
+    log["args"] = config
+    log["sessions"].append(
+        {
+            "started": utc_timestamp(),
+            "resumed_from": resumed_from,
+            "epoch": progress["epoch"],
+            "next_batch": progress["next_batch"],
+        }
+    )
+    if progress["epoch"] > args.epochs:
+        print(f"training already finished ({args.epochs} epochs); nothing to do")
+        return 0
 
-        if val_metrics["minFDE6"] < best_fde:
-            best_fde = val_metrics["minFDE6"]
-            tmp_path = args.save_dir / f"{CHECKPOINT_NAME}.tmp"
-            torch.save(
-                {
-                    "model_state_dict": model.state_dict(),
-                    "optimizer_state_dict": optimizer.state_dict(),
-                    "epoch": epoch,
-                    "val_metrics": val_metrics,
-                },
-                tmp_path,
-            )
-            tmp_path.replace(args.save_dir / CHECKPOINT_NAME)
+    timing = TimingLog(args.save_dir / TIMING_NAME, run_id=f"train:{run_hash[:12]}")
+    deadline = compute_deadline(args.max_hours, args.stop_at, process_start)
+    session_start = time.perf_counter()
+    session = {"steps": 0, "last_save": session_start, "save_seconds": 0.0}
+    seconds_before_session = progress["train_seconds"]
+    step_times: list[float] = []
 
-        now = time.perf_counter()
-        epoch_seconds = now - epoch_start
-        elapsed_seconds = now - training_start
-        eta_seconds = estimate_remaining(elapsed_seconds, epoch, args.epochs)
+    def elapsed() -> float:
+        """Wall-clock training time over all sessions, evaluation included."""
+        return seconds_before_session + time.perf_counter() - session_start
 
-        log["history"].append(
-            {
+    def save_resume(epoch: int, next_batch: int) -> None:
+        start = time.perf_counter()
+        progress["train_seconds"] = elapsed()
+        state = {
+            "model_name": "hivt_lite",
+            "model_config": {},
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": {
+                "schedule": args.lr_schedule,
                 "epoch": epoch,
-                "lr": lr,
-                **{f"train_{key}": value for key, value in train_losses.items()},
-                **val_metrics,
-                "epoch_seconds": epoch_seconds,
-                "elapsed_seconds": elapsed_seconds,
-                "eta_seconds": eta_seconds,
-            }
-        )
-        tmp_path = args.save_dir / f"{METRICS_NAME}.tmp"
-        tmp_path.write_text(json.dumps(log, indent=2), encoding="utf-8")
-        tmp_path.replace(args.save_dir / METRICS_NAME)
+                "next_batch": next_batch,
+                "batches_per_epoch": batches_per_epoch,
+            },
+            "scaler_state_dict": scaler.state_dict(),
+            **{k: v for k, v in progress.items() if k not in ("epoch", "next_batch")},
+            "epoch": epoch,
+            "next_batch": next_batch,
+            "sampler_seed": args.seed,
+            "rng": capture_rng_state(),
+            "sugeno_consequents": list(SugenoWeighting().consequents),
+            "config_hash": run_hash,
+            "cache_manifest_sha256": cache_hash,
+            "git_commit": _git_commit(),
+            "log": log,
+        }
+        save_checkpoint(state, args.save_dir / RESUME_NAME, timing_log=timing)
+        timing.fsync()
+        session["last_save"] = time.perf_counter()
+        session["save_seconds"] = session["last_save"] - start
 
+    def should_stop() -> bool:
+        if args.max_steps_this_run is not None and session["steps"] >= args.max_steps_this_run:
+            return True
+        if deadline is None:
+            return False
+        recent = step_times[-50:]
+        step_estimate = sum(recent) / len(recent) if recent else 0.0
+        needed = step_estimate + session["save_seconds"] + STOP_MARGIN_SECONDS
+        return time.perf_counter() + needed >= deadline
+
+    exit_code = 0
+    try:
+        start_epoch = progress["epoch"]
+        for epoch in range(start_epoch, args.epochs + 1):
+            start_batch = progress["next_batch"] if epoch == start_epoch else 0
+            if epoch != start_epoch:
+                progress.update(
+                    epoch_totals={key: 0.0 for key in progress["epoch_totals"]},
+                    epoch_scenarios=0,
+                    epoch_seconds=0.0,
+                )
+            train_sampler.set_epoch(epoch, start_batch=start_batch)
+            epoch_start = time.perf_counter() - progress["epoch_seconds"]
+            lr = args.lr * lr_factor(args, epoch, 0, batches_per_epoch)
+            model.train()
+
+            last_tick = time.perf_counter()
+            for batch_index, batch in enumerate(train_loader, start=start_batch):
+                timing.add("train", "data_wait", time.perf_counter() - last_tick)
+                if should_stop():
+                    raise _Stop(epoch, batch_index)
+                step_start = time.perf_counter()
+                for group in optimizer.param_groups:
+                    group["lr"] = args.lr * lr_factor(args, epoch, batch_index, batches_per_epoch)
+                timed = progress["global_step"] % args.timing_every == 0
+                _train_step(
+                    batch, model, criterion, optimizer, scaler, device, amp, progress, timing, timed
+                )
+                session["steps"] += 1
+                now = time.perf_counter()
+                step_times.append(now - step_start)
+                timing.add("train", "step_total", now - step_start)
+                progress["next_batch"] = batch_index + 1
+                progress["epoch_seconds"] = now - epoch_start
+                if progress["global_step"] % SUMMARY_EVERY_STEPS == 0:
+                    timing.flush_summaries(epoch=epoch, step=progress["global_step"])
+                    timing.write_memory(epoch=epoch, step=progress["global_step"])
+                if now - session["last_save"] >= args.checkpoint_minutes * 60.0:
+                    save_resume(epoch, batch_index + 1)
+                last_tick = time.perf_counter()
+
+            if progress["epoch_scenarios"] == 0:
+                raise RuntimeError("no training scenario has a valid future step")
+            train_losses = {
+                key: value / progress["epoch_scenarios"]
+                for key, value in progress["epoch_totals"].items()
+            }
+            with timing.span("eval", "inference"):
+                val_metrics = evaluate(model, val_loader, device, amp)
+            epoch_seconds = time.perf_counter() - epoch_start
+            _end_of_epoch(
+                args,
+                epoch,
+                lr,
+                train_losses,
+                val_metrics,
+                model,
+                optimizer,
+                progress,
+                log,
+                epoch_seconds,
+                max(elapsed(), epoch_seconds),
+            )
+            timing.flush_summaries(epoch=epoch, step=progress["global_step"])
+            timing.write_memory(epoch=epoch, step=progress["global_step"])
+            progress["epoch"] = epoch + 1
+            progress["next_batch"] = 0
+            save_resume(epoch + 1, 0)
+
+        if args.select == "last":
+            last = {k: log["history"][-1][k] for k in ("minADE6", "minFDE6", "MR6")}
+            _save_eval_checkpoint(args.save_dir / FINAL_NAME, model, optimizer, args.epochs, last)
+    except _Stop as stop:
+        epoch, next_batch = stop.args
+        progress["epoch"], progress["next_batch"] = epoch, next_batch
+        save_resume(epoch, next_batch)
         print(
-            f"epoch {epoch}/{args.epochs} lr={lr:.2e} loss={train_losses['loss']:.4f} "
-            f"minADE6={val_metrics['minADE6']:.3f} minFDE6={val_metrics['minFDE6']:.3f} "
-            f"MR6={val_metrics['MR6']:.3f} time={epoch_seconds:.1f}s "
-            f"elapsed={format_duration(elapsed_seconds)} eta={format_duration(eta_seconds)}",
-            flush=True,  # so that redirected logs show progress as it happens
+            f"stopped before epoch {epoch} batch {next_batch} "
+            f"(time or step limit); rerun with --resume auto to continue",
+            flush=True,
         )
+        exit_code = EXIT_STOPPED
+    finally:
+        timing.close()
+    return exit_code
+
+
+def _train_step(batch, model, criterion, optimizer, scaler, device, amp, progress, timing, timed):
+    with timing.cuda_span("train", "h2d", enabled=timed):
+        batch = _to_device(batch, device)
+    count = int(batch["focal_fut_mask"].any(dim=1).sum())
+    if count == 0:
+        return
+    optimizer.zero_grad(set_to_none=True)
+    with _autocast(device, amp):
+        with timing.cuda_span("train", "forward", enabled=timed):
+            pred = model(batch["agent_hist"], batch["agent_hist_mask"])
+        with timing.cuda_span("train", "loss", enabled=timed):
+            losses = criterion(pred, batch["focal_fut"], batch["focal_fut_mask"])
+    if not torch.isfinite(losses["loss"]):
+        raise FloatingPointError("training loss is not finite; try --amp bf16 or --amp off")
+
+    with timing.cuda_span("train", "backward", enabled=timed):
+        scaler.scale(losses["loss"]).backward()
+    with timing.cuda_span("train", "optimizer", enabled=timed):
+        scaler.unscale_(optimizer)  # so that clipping sees the true gradient norm
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=MAX_GRAD_NORM)
+        scaler.step(optimizer)
+        scaler.update()
+    progress["global_step"] += 1
+
+    for key in progress["epoch_totals"]:
+        progress["epoch_totals"][key] += losses[key].item() * count
+    progress["epoch_scenarios"] += count
+
+
+def _save_eval_checkpoint(path: Path, model, optimizer, epoch: int, val_metrics: dict) -> None:
+    """The checkpoint format read by eval_sugeno_cp.py (unchanged keys)."""
+    tmp_path = path.with_name(path.name + ".tmp")
+    torch.save(
+        {
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "epoch": epoch,
+            "val_metrics": val_metrics,
+        },
+        tmp_path,
+    )
+    tmp_path.replace(path)
+
+
+def _end_of_epoch(
+    args,
+    epoch,
+    lr,
+    train_losses,
+    val_metrics,
+    model,
+    optimizer,
+    progress,
+    log,
+    epoch_seconds,
+    elapsed_seconds,
+):
+    if args.select == "best_val" and val_metrics["minFDE6"] < progress["best_fde"]:
+        progress["best_fde"] = val_metrics["minFDE6"]
+        path = args.save_dir / CHECKPOINT_NAME
+        _save_eval_checkpoint(path, model, optimizer, epoch, val_metrics)
+
+    eta_seconds = estimate_remaining(elapsed_seconds, epoch, args.epochs)
+    memory = memory_snapshot()
+    log["history"].append(
+        {
+            "epoch": epoch,
+            "lr": lr,
+            **{f"train_{key}": value for key, value in train_losses.items()},
+            **val_metrics,
+            "epoch_seconds": epoch_seconds,
+            "elapsed_seconds": elapsed_seconds,
+            "eta_seconds": eta_seconds,
+            **(memory or {}),
+        }
+    )
+    _write_json_atomic(args.save_dir / METRICS_NAME, log)
+    print(
+        f"epoch {epoch}/{args.epochs} lr={lr:.2e} loss={train_losses['loss']:.4f} "
+        f"minADE6={val_metrics['minADE6']:.3f} minFDE6={val_metrics['minFDE6']:.3f} "
+        f"MR6={val_metrics['MR6']:.3f} time={epoch_seconds:.1f}s "
+        f"elapsed={format_duration(elapsed_seconds)} eta={format_duration(eta_seconds)}",
+        flush=True,  # so that redirected logs show progress as it happens
+    )
+
+
+def _maybe_resume(args, model, optimizer, scaler, progress, log, run_hash, cache_hash):
+    """Restore state for ``--resume``; returns the checkpoint path used, or None."""
+    if args.resume == "none":
+        return None
+    path = args.save_dir / RESUME_NAME if args.resume == "auto" else Path(args.resume)
+    if args.resume == "auto" and not path.exists() and not prev_path(path).exists():
+        print(f"no checkpoint in {args.save_dir}; starting a new run")
+        return None
+    try:
+        state, used = load_checkpoint(path, map_location="cpu")
+    except CheckpointError as error:
+        raise SystemExit(f"cannot resume: {error}") from error
+    check_resume_compatible(state, run_hash, cache_hash, args.allow_config_change)
+    model.load_state_dict(state["model_state_dict"])
+    optimizer.load_state_dict(state["optimizer_state_dict"])
+    scaler.load_state_dict(state["scaler_state_dict"])
+    for key in progress:
+        progress[key] = state[key]
+    log.update({k: v for k, v in state["log"].items() if k != "args"})
+    restore_rng_state(state["rng"])
+    print(
+        f"resumed from {used}: epoch {progress['epoch']} batch {progress['next_batch']} "
+        f"(step {progress['global_step']})"
+    )
+    return str(used)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
