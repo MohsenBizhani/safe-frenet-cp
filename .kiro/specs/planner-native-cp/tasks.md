@@ -13,33 +13,33 @@ passes or you decide otherwise.
   `train_calibration`. Add the `train.py` guard against `val_final` ids. _R1.1–R1.3_
   Done: CSVs generated from the official AV2 S3 val listing (24,988 ids → 12,439 / 12,549).
   Rerunning the CLI on the local `dataset/val` must print `unchanged` for both files.
-- [ ] 0.2 `src/data/av2_map.py`: JSON parser (lanes, crosswalks, resampling, width, flags);
+- [x] 0.2 `src/data/av2_map.py`: JSON parser (lanes, crosswalks, resampling, width, flags);
   no `av2` import (test greps imports). Audit on 2,000 `train_fit` scenarios: element counts
   within 100/150 m, truncation at M = 160, missing maps, per-substage parse time.
   **Decision:** freeze `M`. _R2.1–R2.5_
-  Code done. Preliminary audit on 300 real `train_fit` scenarios: M = 160 (0.7% lose an
-  element within 100 m). The 2,000-scenario audit on your machine freezes `M`.
+  Done. 2,000-scenario audit on the target machine: **M = 160 frozen** (0.45% lose an
+  element within 100 m; 0 missing maps).
 - [x] 0.3 `src/runtime/timing.py`: `timing.jsonl` writer, CUDA-event timers, step summaries,
   memory sampling. Tests: schema, flush, summary statistics. _R5.1–R5.3_
 - [x] 0.4 `src/runtime/checkpoint.py`: atomic save (tmp → fsync → rotate `.prev` → replace →
   sidecar), verified load with fallback, config and manifest hash checks. Tests: a corrupt or
   truncated `last.pt` falls back to `.prev`; an exception during save leaves `last.pt`
   intact. _R4.1–R4.3_
-- [ ] 0.5 `src/data/build_cache.py`: `open_memmap` fields (design.md §6.2), 12-process block
+- [x] 0.5 `src/data/build_cache.py`: `open_memmap` fields (design.md §6.2), 12-process block
   writer, per-block fsync, atomic `done.npy`, `--max-hours`, finalize with SHA-256 manifest
   and `os.replace`. Tests: cache rows bit-identical to `AV2MotionDataset`; a killed build
   resumes and produces identical field hashes. _R3.1–R3.6_
-- [ ] 0.6 `src/data/cached_dataset.py`: lazy memmaps, `__getitems__` gather,
+- [x] 0.6 `src/data/cached_dataset.py`: lazy memmaps, `__getitems__` gather,
   `ResumableBatchSampler`. Test: HiVT-Lite predictions from the cache match the Parquet path
   within 1e-6. _R3.7, R10.3_
-- [ ] 0.7 `train.py` harness: `--cache-dir`, `--resume auto`, `--max-hours`, `--stop-at`,
+- [x] 0.7 `train.py` harness: `--cache-dir`, `--resume auto`, `--max-hours`, `--stop-at`,
   `--checkpoint-minutes`, exit code 3, step-based scheduler, memory and timing logs. HiVT-Lite
   defaults unchanged. Tests: CPU deterministic run with an interruption at step 150 is
   bit-identical to an uninterrupted 300-step run; existing tests pass. _R4.4–R4.5, R10.1_
-- [ ] 0.8 Build the full cache for `train_fit`, `train_calibration`, `val_dev` and
+- [ ] 0.8 (commands in `docs/m0_runbook.md`) Build the full cache for `train_fit`, `train_calibration`, `val_dev` and
   `val_final` on your machine (resumable across the outage). Report sizes and time per
   substage.
-- [ ] 0.9 **Gate G0** on your machine:
+- [ ] 0.9 (commands in `docs/m0_runbook.md`) **Gate G0** on your machine:
   - loader benchmark with batch 32, 6 workers, pinned memory and host-to-device copy: warm
     ≥ 400 scenarios/s, cold ≥ 150, RSS growth < 5% over 20 min;
   - `taskkill /F` during a cache build and during a training save, both followed by a
