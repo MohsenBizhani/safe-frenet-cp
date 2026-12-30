@@ -1,5 +1,11 @@
 """Calibrate the Sugeno conformal tubes on train, evaluate them on validation.
 
+``brier-minFDE6`` is the AV2 definition: with k* the mode of lowest final
+displacement error and p = softmax(pi_logits), ``FDE_k* + (1 - p_k*)^2``.
+
+Both the calibration and the validation split need recorded futures, so
+history-only test splits are rejected.
+
 Run from the repository root, after building ``_frenet_planner``::
 
     python scripts/eval_sugeno_cp.py --checkpoint runs/hivt_fit_baseline/best_hivt_lite.pt
@@ -111,6 +117,55 @@ def check_training_split(checkpoint: Path, calib_ids: list[str]) -> bool:
         return False
     _require_disjoint(set(calib_ids), set(read_scenario_ids(Path(train_csv))), train_csv)
     return True
+
+
+def require_future(mask: torch.Tensor, paths: Sequence[Path], split: str) -> int:
+    """Reject scenarios without any future ground truth.
+
+    Args:
+        mask: bool [B, T] ``focal_fut_mask``.
+        paths: the B scenario files, for the error message.
+        split: split name, for the error message.
+
+    Returns:
+        How many of the scenarios have only part of the future.
+    """
+    available = mask.any(dim=1)
+    missing = torch.nonzero(~available).flatten().tolist()
+    if missing:
+        raise ValueError(
+            f"{split} split lacks future ground truth: {len(missing)} of {len(mask)} scenarios "
+            f"checked have no focal state after t={ANCHOR_STEP}, for example {paths[missing[0]]}. "
+            "History-only splits such as dataset/test cannot be used here."
+        )
+    return int((~mask.all(dim=1)).sum())
+
+
+def brier_min_fde(
+    loc: torch.Tensor,
+    pi_logits: torch.Tensor,
+    focal_fut: torch.Tensor,
+    focal_fut_mask: torch.Tensor,
+) -> torch.Tensor:
+    """[B] values of ``FDE_k* + (1 - p_k*)^2``; k* has the lowest FDE.
+
+    Args:
+        loc: [B, K, T, 2].
+        pi_logits: [B, K].
+        focal_fut: [B, T, 2].
+        focal_fut_mask: bool [B, T] with at least one valid step per scenario.
+            FDE is measured at the last valid step.
+    """
+    mask = focal_fut_mask.bool()
+    if not mask.any(dim=1).all():
+        raise ValueError("every scenario needs at least one valid future step")
+    batch = torch.arange(len(mask))
+    last = torch.where(mask, torch.arange(mask.shape[1]), -1).amax(dim=1)
+    end = loc.float()[batch, :, last]  # [B, K, 2]
+    fde = torch.linalg.vector_norm(end - focal_fut.float()[batch, last].unsqueeze(1), dim=-1)
+    best_fde, best = fde.min(dim=1)
+    probability = pi_logits.float().softmax(dim=1)[batch, best]
+    return best_fde + (1.0 - probability) ** 2
 
 
 def load_ego_state(path: Path) -> tuple[float, float, float, float] | None:
@@ -235,6 +290,10 @@ def run(args: argparse.Namespace) -> dict:
     check_splits(calib_ids, [_scenario_id(path) for path in val_set.files], args.calib_csv)
     split_verified = check_training_split(args.checkpoint, calib_ids)
     calib_set = AV2MotionDataset(args.train_dir, scenario_ids=calib_ids)
+    # Catch a history-only directory before spending time on inference. Every
+    # scenario is checked again while it is processed.
+    for dataset, split in ((calib_set, "calibration"), (val_set, "validation")):
+        require_future(dataset[0]["focal_fut_mask"][None], dataset.files[:1], split)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
@@ -244,10 +303,13 @@ def run(args: argparse.Namespace) -> dict:
     print(f"device={device} calibration={len(calib_set)} validation={len(val_set)}")
 
     calibrator = SugenoConformalCalibrator(alpha=args.alpha)
-    scores = [
-        calibrator.scores(pred, **batch)
-        for batch, pred in _predictions(model, calib_set, device, args)
-    ]
+    scores = []
+    offset = partial_calib = 0
+    for batch, pred in _predictions(model, calib_set, device, args):
+        paths = calib_set.files[offset : offset + len(pred["loc"])]
+        partial_calib += require_future(batch["focal_fut_mask"], paths, "calibration")
+        scores.append(calibrator.scores(pred, **batch))
+        offset += len(paths)
     scores = np.concatenate(scores)
     q = calibrator.calibrate(scores)
     print(f"conformal_quantile_q={q:.4f}")
@@ -256,10 +318,17 @@ def run(args: argparse.Namespace) -> dict:
     count = min(args.planner_samples, len(val_set))
     chosen = set(rng.choice(len(val_set), size=count, replace=False).tolist())
 
-    metrics: dict[str, list] = {"min_ade": [], "min_fde": [], "miss": []}
+    metrics: dict[str, list] = {"min_ade": [], "min_fde": [], "miss": [], "brier": []}
     val_scores, samples = [], []
-    offset = 0
+    offset = partial_val = 0
     for batch, pred in _predictions(model, val_set, device, args):
+        paths = val_set.files[offset : offset + len(pred["loc"])]
+        partial_val += require_future(batch["focal_fut_mask"], paths, "validation")
+        metrics["brier"].append(
+            brier_min_fde(
+                pred["loc"], pred["pi_logits"], batch["focal_fut"], batch["focal_fut_mask"]
+            )
+        )
         for key, value in compute_forecasting_metrics(
             pred["loc"], batch["focal_fut"], batch["focal_fut_mask"]
         ).items():
@@ -281,19 +350,20 @@ def run(args: argparse.Namespace) -> dict:
         offset += len(pred["loc"])
 
     val_scores = np.concatenate(val_scores)
-    val_scores = val_scores[~np.isnan(val_scores)]
     merged = {key: torch.cat(values).double() for key, values in metrics.items()}
     return {
         "checkpoint": str(args.checkpoint),
         "checkpoint_epoch": checkpoint.get("epoch"),
         "training_split_verified": split_verified,
         "alpha": args.alpha,
-        "n_calibration": int((~np.isnan(scores)).sum()),
+        "n_calibration": len(scores),
         "n_validation": len(val_scores),
+        "n_partial_future": {"calibration": partial_calib, "validation": partial_val},
         "conformal_quantile_q": q,
         "minADE6": merged["min_ade"].mean().item(),
         "minFDE6": merged["min_fde"].mean().item(),
         "MR6": merged["miss"].mean().item(),
+        "brier-minFDE6": merged["brier"].mean().item(),
         # Fraction whose whole future lies inside the tube of at least one mode.
         "empirical_coverage": float((val_scores <= q).mean()),
         "planner": evaluate_planner(module, samples) if args.planner_samples else None,
