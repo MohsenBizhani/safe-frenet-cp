@@ -1,10 +1,12 @@
 import json
+import math
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute
 import pyarrow.parquet as pq
 import pytest
 import torch
@@ -24,7 +26,9 @@ def _write_csv(path: Path, ids) -> Path:
     return path
 
 
-def _write_scenario(split_dir: Path, scenario_id: str, with_av: bool = True) -> Path:
+def _write_scenario(
+    split_dir: Path, scenario_id: str, with_av: bool = True, steps: int = 110
+) -> Path:
     """Focal drives along +y from (100, 200); the AV is 20 m behind it."""
     tracks = [("focal", 0.0)] + ([("AV", -20.0)] if with_av else [])
     rows = [
@@ -39,7 +43,7 @@ def _write_scenario(split_dir: Path, scenario_id: str, with_av: bool = True) -> 
             "focal_track_id": "focal",
         }
         for track_id, offset in tracks
-        for t in range(110)
+        for t in range(steps)
     ]
     path = split_dir / scenario_id / f"scenario_{scenario_id}.parquet"
     path.parent.mkdir(parents=True)
@@ -138,7 +142,8 @@ def _fake_planner():
     )
 
 
-def test_end_to_end_report(tmp_path, monkeypatch):
+def _setup_run(tmp_path, monkeypatch) -> list[str]:
+    """Write tiny splits and a checkpoint; return the CLI arguments."""
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(evaluation, "load_planner", _fake_planner)
     calib_ids = [f"c{i}" for i in range(4)]
@@ -156,30 +161,79 @@ def test_end_to_end_report(tmp_path, monkeypatch):
     torch.save({"model_state_dict": HiVTLite().state_dict(), "epoch": 3}, run_dir / "best.pt")
     log = json.dumps({"args": {"train_csv": str(fit_csv)}})
     (run_dir / "metrics.json").write_text(log, encoding="utf-8")
-    out_json = tmp_path / "out" / "report.json"
+    return [
+        f"--checkpoint={run_dir / 'best.pt'}",
+        f"--calib-csv={calib_csv}",
+        f"--train-dir={tmp_path / 'train'}",
+        f"--val-dir={tmp_path / 'val'}",
+        "--alpha=0.5",
+        "--planner-samples=10",
+        f"--out-json={tmp_path / 'out' / 'report.json'}",
+        "--batch-size=2",
+        "--num-workers=0",
+    ]
 
-    evaluation.main(
-        [
-            f"--checkpoint={run_dir / 'best.pt'}",
-            f"--calib-csv={calib_csv}",
-            f"--train-dir={tmp_path / 'train'}",
-            f"--val-dir={tmp_path / 'val'}",
-            "--alpha=0.5",
-            "--planner-samples=10",
-            f"--out-json={out_json}",
-            "--batch-size=2",
-            "--num-workers=0",
-        ]
-    )
 
-    report = json.loads(out_json.read_text(encoding="utf-8"))
+def test_end_to_end_report(tmp_path, monkeypatch):
+    evaluation.main(_setup_run(tmp_path, monkeypatch))
+
+    report = json.loads((tmp_path / "out" / "report.json").read_text(encoding="utf-8"))
     assert report["training_split_verified"] and report["checkpoint_epoch"] == 3
     assert (report["n_calibration"], report["n_validation"]) == (4, 3)
     assert report["conformal_quantile_q"] > 0
     assert 0.0 <= report["empirical_coverage"] <= 1.0
-    assert {"minADE6", "minFDE6", "MR6"} <= set(report)
+    assert {"minADE6", "minFDE6", "MR6", "brier-minFDE6"} <= set(report)
+    # The Brier penalty lies in [0, 1].
+    assert report["minFDE6"] <= report["brier-minFDE6"] <= report["minFDE6"] + 1.0
+    assert report["n_partial_future"] == {"calibration": 0, "validation": 0}
     planner = report["planner"]
     assert (planner["n_scenarios"], planner["n_skipped_no_av"]) == (2, 1)
     assert planner["no_cp"]["feasible_rate"] == 1.0
     assert planner["sugeno_cp"]["feasible_rate"] == 0.0
     assert planner["sugeno_cp"]["mean_slack"] == 1.0
+
+
+# "v0" is probed before inference; "v1" and "c3" are only reached inside the loops.
+@pytest.mark.parametrize(
+    ("split", "scenario_id", "name"),
+    [("val", "v0", "validation"), ("val", "v1", "validation"), ("train", "c3", "calibration")],
+)
+def test_history_only_scenarios_are_rejected(tmp_path, monkeypatch, split, scenario_id, name):
+    argv = _setup_run(tmp_path, monkeypatch)
+    path = tmp_path / split / scenario_id / f"scenario_{scenario_id}.parquet"
+    table = pq.read_table(path)
+    pq.write_table(table.filter(pa.compute.less(table["timestep"], 50)), path)
+
+    with pytest.raises(ValueError, match=f"{name} split lacks future ground truth"):
+        evaluation.main(argv)
+    assert not (tmp_path / "out" / "report.json").exists()
+
+
+def test_require_future_counts_partial_futures():
+    mask = torch.ones(3, 60, dtype=torch.bool)
+    mask[1, 30:] = False
+    assert evaluation.require_future(mask, ["a", "b", "c"], "validation") == 1
+    mask[2] = False
+    with pytest.raises(ValueError, match="1 of 3 .* for example c"):
+        evaluation.require_future(mask, ["a", "b", "c"], "validation")
+
+
+def test_brier_min_fde_uses_the_probability_of_the_best_fde_mode():
+    loc = torch.zeros(2, 6, 60, 2)
+    loc[..., 0] = 10.0
+    loc[0, 2, -1] = torch.tensor([3.0, 4.0])  # best final error: 5 m
+    loc[1, 4, 29] = torch.tensor([0.0, 1.0])  # best at the last valid step: 1 m
+    loc[1, 0, -1] = 0.0  # perfect only at a step without ground truth
+    fut = torch.zeros(2, 60, 2)
+    fut[1, 30:] = float("nan")
+    mask = torch.ones(2, 60, dtype=torch.bool)
+    mask[1, 30:] = False
+    logits = torch.zeros(2, 6)
+    logits[0, 2] = math.log(5.0)  # p = 5 / 10
+    logits[1, 0] = 100.0  # the confident mode is not k*, so p_k* is about 0
+
+    result = evaluation.brier_min_fde(loc, logits, fut, mask)
+
+    torch.testing.assert_close(result, torch.tensor([5.0 + 0.25, 1.0 + 1.0]))
+    with pytest.raises(ValueError, match="valid future step"):
+        evaluation.brier_min_fde(loc, logits, fut, torch.zeros_like(mask))
