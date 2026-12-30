@@ -34,6 +34,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.data.cache_schema import HIVT_LITE_FIELDS
 from src.data.cached_dataset import CachedSceneDataset, ResumableBatchSampler, identity_collate
 from src.predictor.hivt_lite import HiVTLite
+from src.predictor.hivt_lite_map import HiVTLiteMap
+from src.predictor.train import forward_batch
 from src.runtime.checkpoint import atomic_write_bytes, atomic_write_json, file_sha256
 from src.runtime.prereg import require_val_final_access
 from src.runtime.timing import TimingLog, utc_timestamp
@@ -46,11 +48,16 @@ OPTIONAL_OUTPUTS = {"scale_axes": (6, 60, 2)}
 def load_model(checkpoint_path: Path) -> tuple[torch.nn.Module, dict]:
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     name = checkpoint.get("model_name", "hivt_lite")
-    if name != "hivt_lite":
+    classes = {"hivt_lite": HiVTLite, "hivt_lite_map": HiVTLiteMap}
+    if name not in classes:
         raise ValueError(f"unknown model_name {name!r} in {checkpoint_path}")
-    model = HiVTLite(**checkpoint.get("model_config", {}))
+    model = classes[name](**checkpoint.get("model_config", {}))
     model.load_state_dict(checkpoint["model_state_dict"])
     return model.eval(), checkpoint
+
+
+def _to_device(batch: dict, device) -> dict:
+    return {k: v.to(device, non_blocking=True) for k, v in batch.items()}
 
 
 def prediction_dir(out_root: Path, checkpoint_sha: str, split: str) -> Path:
@@ -93,8 +100,9 @@ def export(args: argparse.Namespace) -> int:
     require_val_final_access(
         args.split, args.prereg, [checkpoint_sha], None, purpose="export_predictions"
     )
-    dataset = CachedSceneDataset(args.cache_dir, args.split, fields=HIVT_LITE_FIELDS)
     model, checkpoint = load_model(args.checkpoint)
+    fields = HiVTLiteMap.input_keys if isinstance(model, HiVTLiteMap) else HIVT_LITE_FIELDS
+    dataset = CachedSceneDataset(args.cache_dir, args.split, fields=fields)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model.to(device)
 
@@ -128,9 +136,7 @@ def export(args: argparse.Namespace) -> int:
         num_workers=args.num_workers,
         pin_memory=device.type == "cuda",
     )
-    probe = model(
-        torch.zeros(1, 32, 50, 6, device=device), torch.ones(1, 32, 50, dtype=bool, device=device)
-    )
+    probe = forward_batch(model, _to_device(dataset.__getitems__([0]), device))
     shapes = {**OUTPUTS, **{k: v for k, v in OPTIONAL_OUTPUTS.items() if k in probe}}
     if not info_path.is_file():
         for name, shape in shapes.items():
@@ -153,10 +159,7 @@ def export(args: argparse.Namespace) -> int:
             log.add("export", "data_wait", time.perf_counter() - tick)
             rows = batch["index"].numpy()
             with log.cuda_span("export", "forward"):
-                pred = model(
-                    batch["agent_hist"].to(device, non_blocking=True),
-                    batch["agent_hist_mask"].to(device, non_blocking=True),
-                )
+                pred = forward_batch(model, _to_device(batch, device))
             for name in shapes:
                 arrays[name][rows] = pred[name].float().cpu().numpy()
             done[rows] = True

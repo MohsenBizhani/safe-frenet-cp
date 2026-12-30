@@ -302,3 +302,46 @@ def test_study_end_to_end_with_resume(setup, capsys):
         planner_cp_study.main([*args, "--eval-split=val_final"])
     with pytest.raises(SystemExit):
         planner_cp_study.main([*args, "--calib-split=val_final"])
+
+
+@needs_planner
+def test_map_model_export_and_study(setup, tmp_path):
+    from src.predictor.hivt_lite_map import HiVTLiteMap
+
+    tmp, _ = setup
+    torch.manual_seed(0)
+    model = HiVTLiteMap()
+    checkpoint = tmp_path / "map.pt"
+    state = {
+        "model_state_dict": model.state_dict(),
+        "epoch": 1,
+        "model_name": "hivt_lite_map",
+        "model_config": model.config,
+    }
+    torch.save(state, checkpoint)
+    out_root = tmp_path / "preds"
+    for split in ("train_calibration", "val_dev"):
+        assert (
+            export_predictions.main(
+                [
+                    f"--checkpoint={checkpoint}",
+                    f"--cache-dir={tmp / 'cache'}",
+                    f"--split={split}",
+                    f"--out-root={out_root}",
+                    "--num-workers=0",
+                ]
+            )
+            == 0
+        )
+    sha = export_predictions.file_sha256(checkpoint)
+    axes = np.load(export_predictions.prediction_dir(out_root, sha, "val_dev") / "scale_axes.npy")
+    np.testing.assert_allclose(np.linalg.norm(axes, axis=-1), 1.0, atol=1e-5)
+    args = [
+        f"--checkpoint={checkpoint}",
+        f"--cache-dir={tmp / 'cache'}",
+        f"--pred-root={out_root}",
+        "--workers=0",
+        "--bootstrap=100",
+        f"--out-dir={tmp_path / 'study'}",
+    ]
+    assert planner_cp_study.main(args) == 0
