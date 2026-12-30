@@ -19,6 +19,9 @@ from types import ModuleType
 
 import numpy as np
 
+from src.uncertainty.cp_variants import extend_to_now, window_bounds
+from src.uncertainty.frenet_np import Reference, project
+
 MODULE_NAME = "_frenet_planner"
 BUILD_DIR = Path(__file__).resolve().parents[2] / "cpp" / "planner" / "build"
 # Must match kMaxLateralOffset in frenet_planner.cpp.
@@ -88,6 +91,7 @@ class FrenetPlannerWrapper:
         if (np.linalg.norm(np.diff(self.reference, axis=0), axis=1) <= 1e-9).any():
             raise ValueError("reference has repeated consecutive points")
         self.module = load_planner() if module is None else module
+        self._reference_np = Reference.from_points(self.reference)
 
     def obstacles_from_prediction(
         self,
@@ -177,6 +181,106 @@ class FrenetPlannerWrapper:
             0.5 * (max(d_high) - min(d_low)) + half_width,
             radius,
             *times,
+        )
+
+    def _stretch(self, s: float, d: float, half_d: float) -> float:
+        """The curvature stretch of ``_box``: arc-length factor on the inside of a curve."""
+        ref = self._reference_np
+        segment = max(int(np.searchsorted(ref.start_s, s, side="right")) - 1, 0)
+        kappa = float(ref.curvature_at(np.array([segment]), np.array([s]))[0])
+        inner_d = d + np.copysign(half_d, kappa)
+        return max(1.0 / max(1.0 - kappa * inner_d, 0.2), 1.0)
+
+    def obstacles_from_frenet_boxes(
+        self, boxes, *, half_length: float = 4.7, half_width: float = 2.0
+    ) -> list:
+        """``ObstacleBox`` objects from planner-frame core boxes (design.md §3.7).
+
+        Args:
+            boxes: [..., 6] of (s, d, half_s, half_d, t_start, t_end) in this wrapper's
+                reference frame, from ``PlannerFrameCalibrator.boxes``. Rows with NaN
+                are skipped.
+            half_length, half_width: summed ego and agent half sizes, as in
+                :meth:`obstacles_from_prediction`. ``half_length`` gets the same
+                curvature stretch as there.
+
+        A box is dropped only if its footprint-inflated lateral extent lies entirely
+        outside ``|d| <= MAX_LATERAL_OFFSET_M``, where the ego cannot be.
+        """
+        boxes = np.asarray(boxes, dtype=np.float64).reshape(-1, 6)
+        out = []
+        for s, d, half_s, half_d, t_start, t_end in boxes:
+            if not np.isfinite([s, d, half_s, half_d, t_start, t_end]).all():
+                continue
+            if half_s < 0 or half_d < 0 or t_end < t_start:
+                raise ValueError("boxes need non-negative half sizes and t_start <= t_end")
+            total_d = half_d + half_width
+            if abs(d) - total_d > MAX_LATERAL_OFFSET_M:
+                continue
+            total_s = half_s + half_length * self._stretch(s, d, total_d)
+            out.append(self.module.ObstacleBox(s, d, total_s, total_d, 0.0, t_start, t_end))
+        return out
+
+    def obstacles_from_rectangles(
+        self,
+        loc,
+        half_extents,
+        axes,
+        *,
+        half_length: float = 4.7,
+        half_width: float = 2.0,
+        window: int = 5,
+        dt: float = 0.1,
+    ) -> list:
+        """``ObstacleBox`` objects covering oriented rectangles, one per (mode, window).
+
+        Args:
+            loc: [K, T, 2] rectangle centers; step i is at time ``(i + 1) * dt``.
+            half_extents: [K, T, 2] half sizes along ``axes`` and its left normal.
+            axes: [K, T, 2] first rectangle axis (need not be normalized).
+
+        The window layout and the t = 0 extrapolation are those of
+        :meth:`obstacles_from_prediction`. Each window's box is the (s, d) bounding
+        box of the projected corners of all its rectangles, plus the footprint as in
+        :meth:`obstacles_from_frenet_boxes`. Exact on a straight reference; on a
+        curved one, corner projection approximates the rectangle's extent.
+        """
+        loc = np.asarray(loc, dtype=np.float64)
+        half = np.asarray(half_extents, dtype=np.float64)
+        axes = np.asarray(axes, dtype=np.float64)
+        if loc.ndim != 3 or loc.shape[2] != 2 or half.shape != loc.shape or axes.shape != loc.shape:
+            raise ValueError("expected loc, half_extents and axes of shape [K, T, 2]")
+        if not (np.isfinite(loc).all() and np.isfinite(half).all() and np.isfinite(axes).all()):
+            raise ValueError("loc, half_extents and axes must be finite")
+        if loc.shape[1] == 0:
+            return []
+        loc, half, axes = extend_to_now(loc, half, axes)
+        e1 = axes / np.maximum(np.linalg.norm(axes, axis=-1, keepdims=True), 1e-12)
+        e2 = np.stack([-e1[..., 1], e1[..., 0]], axis=-1)
+        signs = np.array([[1, 1], [1, -1], [-1, 1], [-1, -1]], dtype=np.float64)
+        corners = (
+            loc[:, :, None]
+            + signs[None, None, :, :1] * half[:, :, None, :1] * e1[:, :, None]
+            + signs[None, None, :, 1:] * half[:, :, None, 1:] * e2[:, :, None]
+        )  # [K, T + 1, 4, 2]
+        projection = project(corners, self.reference)
+        boxes = []
+        for mode in range(loc.shape[0]):
+            for begin, end in window_bounds(loc.shape[1] - 1, window):
+                s = projection.s[mode, begin : end + 1]
+                d = projection.d[mode, begin : end + 1]
+                boxes.append(
+                    [
+                        0.5 * (s.max() + s.min()),
+                        0.5 * (d.max() + d.min()),
+                        0.5 * (s.max() - s.min()),
+                        0.5 * (d.max() - d.min()),
+                        begin * dt,
+                        end * dt,
+                    ]
+                )
+        return self.obstacles_from_frenet_boxes(
+            np.array(boxes), half_length=half_length, half_width=half_width
         )
 
     def to_frenet(self, state):

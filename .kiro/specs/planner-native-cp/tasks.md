@@ -1,6 +1,6 @@
 # Tasks: planner-native conformal tubes + HiVT-Lite-Map
 
-Status: **M0 in progress** on branch `feat/planner-native-cp` (from `main` at `cd4b0f1`).
+Status: **M0 done (G0 passed); M1 code done, G1 run pending** on branch `feat/planner-native-cp` (from `main` at `cd4b0f1`).
 PRs follow milestone boundaries.
 
 Each task lists the requirements it covers. A gate blocks every later milestone until it
@@ -36,33 +36,43 @@ passes or you decide otherwise.
   `--checkpoint-minutes`, exit code 3, step-based scheduler, memory and timing logs. HiVT-Lite
   defaults unchanged. Tests: CPU deterministic run with an interruption at step 150 is
   bit-identical to an uninterrupted 300-step run; existing tests pass. _R4.4–R4.5, R10.1_
-- [ ] 0.8 (commands in `docs/m0_runbook.md`) Build the full cache for `train_fit`, `train_calibration`, `val_dev` and
+- [x] 0.8 (commands in `docs/m0_runbook.md`) Build the full cache for `train_fit`, `train_calibration`, `val_dev` and
   `val_final` on your machine (resumable across the outage). Report sizes and time per
   substage.
-- [ ] 0.9 (commands in `docs/m0_runbook.md`) **Gate G0** on your machine:
+  Done: 180,018 / 19,890 / 12,439 / 12,549 rows, 0 missing maps, 200/200 rows equal to
+  `AV2MotionDataset` in every split.
+- [x] 0.9 (commands in `docs/m0_runbook.md`) **Gate G0** on your machine:
   - loader benchmark with batch 32, 6 workers, pinned memory and host-to-device copy: warm
     ≥ 400 scenarios/s, cold ≥ 150, RSS growth < 5% over 20 min;
   - `taskkill /F` during a cache build and during a training save, both followed by a
     successful resume. _R4.6_
+  **Passed** (Windows 11, RTX 4060, Defender exclusions on `cache/` and `runs/`):
+  warm 15,704 scenarios/s (min 30 s window 5,931), memory growth 0.23%; cold (after reboot)
+  19,139 scenarios/s (min window 14,662, first full pass 16.9 s), growth 0.04%; cache build
+  killed mid-run resumed at 12,288/40,000 rows and finished with all 21 fields identical to
+  the reference; training `--stop-at` stopped cleanly before epoch 3 batch 67.
+  Not reported: the `taskkill /F` during training (runbook D.1–D.3). It is covered by the
+  CPU bit-identity tests and a `kill -9` test in the sandbox; rerun it before M2a.
 
 ## M1 — Post-hoc study on frozen HiVT-Lite (≈ 0.3 GPU-h)
 
-- [ ] 1.1 `src/uncertainty/frenet_np.py`: vectorized projector. Test: agrees with C++
+- [x] 1.1 `src/uncertainty/frenet_np.py`: vectorized projector. Test: agrees with C++
   `cartesian_to_frenet` within 1e-9 m on random straight and curved references. _R7.5_
-- [ ] 1.2 `src/uncertainty/cp_variants.py`: `IsoTimewiseCalibrator`, `ScaleRectCalibrator`,
+- [x] 1.2 `src/uncertainty/cp_variants.py`: `IsoTimewiseCalibrator`, `ScaleRectCalibrator`,
   `PlannerFrameCalibrator` (P and T). Tests: lemma property test (10,000 cases, R7.4);
   `S_T ≤ S_P` on every case; NaN handling; synthetic coverage. _R7.1–R7.4_
-- [ ] 1.3 Wrapper additions `obstacles_from_frenet_boxes`, `obstacles_from_rectangles`, and
+- [x] 1.3 Wrapper additions `obstacles_from_frenet_boxes`, `obstacles_from_rectangles`, and
   the d-extent reach filter. Tests: windows and `t = 0` layout match
   `obstacles_from_prediction`; corner projection on a straight reference; C++ contract tests
   unchanged. _R8.1–R8.5_
-- [ ] 1.4 `scripts/export_predictions.py`: resumable per-split memmaps keyed by checkpoint
+- [x] 1.4 `scripts/export_predictions.py`: resumable per-split memmaps keyed by checkpoint
   SHA-256. Run it for HiVT-Lite on `train_calibration` and `val_dev`. _R4.7_
-- [ ] 1.5 `scripts/planner_cp_study.py`: E filter, 12 arms × 3 α + `no_cp`, 12-process
+- [x] 1.5 `scripts/planner_cp_study.py`: E filter, 12 arms × 3 α + `no_cp`, 12-process
   resumable planner runs, the metrics of R9.2, McNemar, paired bootstrap, Clopper–Pearson,
   Holm, curves, Markdown and JSON report. Refuses `val_final` without preregistration.
   _R1.4, R7.6, R9.1–R9.4_
-- [ ] 1.6 **Gate G1:** run the study on `val_dev` and report the primary comparison. If it
+- [ ] 1.6 (commands in `docs/m1_runbook.md`) **Gate G1:** run the study on `val_dev` and
+  report the primary comparison. If it
   fails, stop (or record your decision in the +2 to +5 pp band).
 
 ## M2a — HiVT-Lite-Map on the 25% subset (≈ 5–6 GPU-h)
