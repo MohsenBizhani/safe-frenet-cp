@@ -1,5 +1,7 @@
-# Datasets (Argoverse 2 / DuckDB)
+# Datasets (Argoverse 2 / DuckDB) and the memory-mapped scenario cache
 dataset/
+cache/
+cache_*/
 *.parquet
 *.tar
 *.tar.gz
