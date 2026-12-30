@@ -1,0 +1,106 @@
+# Tasks: planner-native conformal tubes + HiVT-Lite-Map
+
+Status: **approved direction, not started.** After you approve these spec files, work starts
+on a new branch from `main` (`cd4b0f1`), for example `feat/planner-native-cp`. PRs follow
+milestone boundaries.
+
+Each task lists the requirements it covers. A gate blocks every later milestone until it
+passes or you decide otherwise.
+
+## M0 — Infrastructure (CPU only)
+
+- [ ] 0.1 `src/data/splits.py`: write `splits/val_dev.csv` / `splits/val_final.csv` (hash,
+  seed 1001, 50/50). Tests: deterministic, disjoint, complete, no overlap with `train_fit` /
+  `train_calibration`. Add the `train.py` guard against `val_final` ids. _R1.1–R1.3_
+- [ ] 0.2 `src/data/av2_map.py`: JSON parser (lanes, crosswalks, resampling, width, flags);
+  no `av2` import (test greps imports). Audit on 2,000 `train_fit` scenarios: element counts
+  within 100/150 m, truncation at M = 160, missing maps, per-substage parse time.
+  **Decision:** freeze `M`. _R2.1–R2.5_
+- [ ] 0.3 `src/runtime/timing.py`: `timing.jsonl` writer, CUDA-event timers, step summaries,
+  memory sampling. Tests: schema, flush, summary statistics. _R5.1–R5.3_
+- [ ] 0.4 `src/runtime/checkpoint.py`: atomic save (tmp → fsync → rotate `.prev` → replace →
+  sidecar), verified load with fallback, config and manifest hash checks. Tests: a corrupt or
+  truncated `last.pt` falls back to `.prev`; an exception during save leaves `last.pt`
+  intact. _R4.1–R4.3_
+- [ ] 0.5 `src/data/build_cache.py`: `open_memmap` fields (design.md §6.2), 12-process block
+  writer, per-block fsync, atomic `done.npy`, `--max-hours`, finalize with SHA-256 manifest
+  and `os.replace`. Tests: cache rows bit-identical to `AV2MotionDataset`; a killed build
+  resumes and produces identical field hashes. _R3.1–R3.6_
+- [ ] 0.6 `src/data/cached_dataset.py`: lazy memmaps, `__getitems__` gather,
+  `ResumableBatchSampler`. Test: HiVT-Lite predictions from the cache match the Parquet path
+  within 1e-6. _R3.7, R10.3_
+- [ ] 0.7 `train.py` harness: `--cache-dir`, `--resume auto`, `--max-hours`, `--stop-at`,
+  `--checkpoint-minutes`, exit code 3, step-based scheduler, memory and timing logs. HiVT-Lite
+  defaults unchanged. Tests: CPU deterministic run with an interruption at step 150 is
+  bit-identical to an uninterrupted 300-step run; existing tests pass. _R4.4–R4.5, R10.1_
+- [ ] 0.8 Build the full cache for `train_fit`, `train_calibration`, `val_dev` and
+  `val_final` on your machine (resumable across the outage). Report sizes and time per
+  substage.
+- [ ] 0.9 **Gate G0** on your machine:
+  - loader benchmark with batch 32, 6 workers, pinned memory and host-to-device copy: warm
+    ≥ 400 scenarios/s, cold ≥ 150, RSS growth < 5% over 20 min;
+  - `taskkill /F` during a cache build and during a training save, both followed by a
+    successful resume. _R4.6_
+
+## M1 — Post-hoc study on frozen HiVT-Lite (≈ 0.3 GPU-h)
+
+- [ ] 1.1 `src/uncertainty/frenet_np.py`: vectorized projector. Test: agrees with C++
+  `cartesian_to_frenet` within 1e-9 m on random straight and curved references. _R7.5_
+- [ ] 1.2 `src/uncertainty/cp_variants.py`: `IsoTimewiseCalibrator`, `ScaleRectCalibrator`,
+  `PlannerFrameCalibrator` (P and T). Tests: lemma property test (10,000 cases, R7.4);
+  `S_T ≤ S_P` on every case; NaN handling; synthetic coverage. _R7.1–R7.4_
+- [ ] 1.3 Wrapper additions `obstacles_from_frenet_boxes`, `obstacles_from_rectangles`, and
+  the d-extent reach filter. Tests: windows and `t = 0` layout match
+  `obstacles_from_prediction`; corner projection on a straight reference; C++ contract tests
+  unchanged. _R8.1–R8.5_
+- [ ] 1.4 `scripts/export_predictions.py`: resumable per-split memmaps keyed by checkpoint
+  SHA-256. Run it for HiVT-Lite on `train_calibration` and `val_dev`. _R4.7_
+- [ ] 1.5 `scripts/planner_cp_study.py`: E filter, 12 arms × 3 α + `no_cp`, 12-process
+  resumable planner runs, the metrics of R9.2, McNemar, paired bootstrap, Clopper–Pearson,
+  Holm, curves, Markdown and JSON report. Refuses `val_final` without preregistration.
+  _R1.4, R7.6, R9.1–R9.4_
+- [ ] 1.6 **Gate G1:** run the study on `val_dev` and report the primary comparison. If it
+  fails, stop (or record your decision in the +2 to +5 pp band).
+
+## M2a — HiVT-Lite-Map on the 25% subset (≈ 5–6 GPU-h)
+
+- [ ] 2.1 `src/predictor/hivt_lite_map.py`: encoder (type embedding, map PointNet, kNN fusion
+  on anchors only), proposal + refinement decoder, oriented head and `scale_axes`, isotropic
+  variant. Tests: output contract, rigid-transform invariance ≤ 1e-4 m, masked inputs
+  ignored, `input_keys` excludes targets, future-row removal leaves inputs identical,
+  ≤ 5.0 M parameters, kNN candidate tensor shape. _R6.1–R6.5_
+- [ ] 2.2 `HiVTLiteMapLoss`. Tests: finite bf16 backward pass; NLL equals a closed form on a
+  toy case; `k_F` selection matches brier's `k*`. _R6.6_
+- [ ] 2.3 Smoke run on 2,000 scenarios plus a 500-step profile at batch 32 (and 48, if it
+  fits).
+- [ ] 2.4 Two subset runs (oriented and isotropic head), 20 epochs each, `--stop-at 13:40`.
+- [ ] 2.5 **Gate G2a** (memory, time projection, `val_dev` minFDE6 ≤ 1.75).
+
+## M3a — Post-hoc study on the subset models (CPU)
+
+- [ ] 3.1 Export predictions and run the study for both heads on `val_dev`.
+- [ ] 3.2 **Gate G3a.** Choose the head for M2b: oriented if it cuts the mean `half_d` at
+  window 11 by ≥ 10% at α = 0.1 with matched coverage; otherwise isotropic.
+
+## M2b — Full run (≈ 10–16 GPU-h)
+
+- [ ] 4.1 40 epochs on full `train_fit` with the chosen head, outage-safe schedule, last
+  epoch reported.
+- [ ] 4.2 **Gate G2b** (`val_dev` minFDE6 ≤ 1.50, brier-minFDE6 ≤ 2.15).
+
+## M3b / M4 — Final evaluation
+
+- [ ] 5.1 Post-hoc study on the M2b model (`val_dev`), latency report (R5.4).
+- [ ] 5.2 Write and commit `docs/preregistration.md` (checkpoint hashes, commit, config
+  hash, primary endpoint, margins, thresholds).
+- [ ] 5.3 Single `val_final` run of the study for HiVT-Lite and HiVT-Lite-Map; accuracy
+  metrics with bootstrap CIs; H1–H6 marked met or not met; disclosures (design.md §9).
+- [ ] 5.4 (Optional) AV2 test-server export, accuracy only.
+
+## Optional
+
+- [ ] M5 — C4 conformal-training study (only if G3a passed): post-hoc vs hard quantile vs
+  smooth quantile vs CVaR vs VR-ConfTr-style; 3 seeds; CP batch 32/64/128; gradient
+  variance and floor fraction per mode. Scoped in a separate spec before starting.
+- [ ] M6 — Map-derived curved ego reference (only if G1 passed): rerun M1/M3 arms with the
+  AV's lane centerline as `ρ`.
