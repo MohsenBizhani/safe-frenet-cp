@@ -1,5 +1,6 @@
 import json
 import os
+import pickle
 import random
 import sys
 from pathlib import Path
@@ -125,7 +126,7 @@ def test_serialization_error_leaves_existing_files_intact(tmp_path):
     path = tmp_path / "last.pt"
     save_checkpoint(_training_state(1), path)
     before = path.read_bytes()
-    with pytest.raises(Exception):
+    with pytest.raises((AttributeError, TypeError, pickle.PicklingError)):
         save_checkpoint({"bad": lambda: None}, path)  # lambdas cannot be pickled
     assert path.read_bytes() == before
     assert not prev_path(path).exists()

@@ -277,9 +277,7 @@ def check_resume_compatible(
     """Refuse to resume a run whose config or cache differs from the checkpoint's."""
     problems = []
     if state.get("config_hash") != expected_config_hash:
-        problems.append(
-            f"config hash {state.get('config_hash')} != current {expected_config_hash}"
-        )
+        problems.append(f"config hash {state.get('config_hash')} != current {expected_config_hash}")
     if state.get("cache_manifest_sha256") != expected_cache_sha256:
         problems.append(
             f"cache manifest {state.get('cache_manifest_sha256')} != current "
