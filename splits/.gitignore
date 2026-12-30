@@ -1,0 +1,5 @@
+# Ignore everything in splits/ except CSV/Markdown artifacts and .gitkeep
+*
+!.gitkeep
+!*.csv
+!*.md
