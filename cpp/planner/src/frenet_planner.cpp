@@ -34,6 +34,7 @@ constexpr double kEndTemperature = 1e-3;
 constexpr double kCoolingSteepness = 10.0;
 
 constexpr int kSearchIterations = 40;       // for the closest approach to an obstacle
+constexpr double kSearchPrecision = 1e-10;  // m
 constexpr double kTolerance = 1e-9;
 constexpr double kMaxSteps = 10000.0;
 
@@ -152,9 +153,15 @@ double signed_distance(double s, double d, const ObstacleBox& box) {
     return std::sqrt(out_s * out_s + out_d * out_d) + std::min(std::max(gap_s, gap_d), 0.0);
 }
 
-// Depth by which the segment enters the inflated obstacle, 0 if it stays outside.
-// Checking the whole segment means fast motion cannot skip a thin obstacle.
-double penetration(double s0, double d0, double s1, double d1, const ObstacleBox& box) {
+// Depth by which the ego, moving from (s0, d0) at t0 to (s1, d1) at t1, enters the
+// inflated obstacle while it is active; 0 if it does not. Checking the whole
+// segment means fast motion cannot skip a thin obstacle or a short time window.
+// Depths no greater than `floor` may be reported as 0.
+double penetration(double t0, double s0, double d0, double t1, double s1, double d1,
+                   const ObstacleBox& box, double floor) {
+    if (t1 < box.t_start || t0 > box.t_end) {
+        return 0.0;
+    }
     const double reach_s = box.half_s + box.radius;
     const double reach_d = box.half_d + box.radius;
     if (std::min(s0, s1) > box.s + reach_s || std::max(s0, s1) < box.s - reach_s ||
@@ -164,10 +171,17 @@ double penetration(double s0, double d0, double s1, double d1, const ObstacleBox
     const auto distance_at = [&](double a) {
         return signed_distance(s0 + a * (s1 - s0), d0 + a * (d1 - d0), box);
     };
-    // Ternary search for the minimum of a convex function on [0, 1].
-    double lo = 0.0;
-    double hi = 1.0;
-    for (int i = 0; i < kSearchIterations; ++i) {
+    // Ternary search for the minimum of a convex function over the part of the
+    // segment, parameterized on [0, 1], that falls inside the time window.
+    const double duration = t1 - t0;
+    double lo = duration > 0.0 ? std::clamp((box.t_start - t0) / duration, 0.0, 1.0) : 0.0;
+    double hi = duration > 0.0 ? std::clamp((box.t_end - t0) / duration, 0.0, 1.0) : 1.0;
+    // Distance changes no faster than position, which bounds the depth cheaply.
+    const double length = std::abs(s1 - s0) + std::abs(d1 - d0);
+    if (box.radius - distance_at(0.5 * (lo + hi)) + 0.5 * (hi - lo) * length <= floor) {
+        return 0.0;
+    }
+    for (int i = 0; i < kSearchIterations && (hi - lo) * length > kSearchPrecision; ++i) {
         const double third = (hi - lo) / 3.0;
         if (distance_at(lo + third) < distance_at(hi - third)) {
             hi -= third;
@@ -244,7 +258,7 @@ public:
 
             // Weighted by speed squared, so that an unavoidable overlap favors
             // slowing down over rushing through.
-            const double slack = worst_penetration(prev_s, prev_d, s, d);
+            const double slack = worst_penetration(prev_t, prev_s, prev_d, t, s, d);
             max_slack = std::max(max_slack, slack);
             slack_integral += slack * (1.0 + ds * ds + dd * dd) * (t - prev_t);
 
@@ -297,10 +311,11 @@ private:
                 end};
     }
 
-    double worst_penetration(double s0, double d0, double s1, double d1) const {
+    double worst_penetration(double t0, double s0, double d0, double t1, double s1,
+                             double d1) const {
         double worst = 0.0;
         for (const auto& box : obstacles_) {
-            worst = std::max(worst, penetration(s0, d0, s1, d1, box));
+            worst = std::max(worst, penetration(t0, s0, d0, t1, s1, d1, box, worst));
         }
         return worst;
     }
@@ -345,6 +360,9 @@ void validate(const FrenetPoint& start, const std::vector<ObstacleBox>& obstacle
                 "obstacles must be finite");
         require(box.half_s >= 0.0 && box.half_d >= 0.0 && box.radius >= 0.0,
                 "obstacle extents must be non-negative");
+        // t_end may be infinite; the comparison also rejects NaN.
+        require(std::isfinite(box.t_start) && box.t_end >= box.t_start,
+                "obstacle time window requires finite t_start <= t_end");
     }
 }
 

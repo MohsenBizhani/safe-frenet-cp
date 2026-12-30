@@ -69,14 +69,18 @@ NB_MODULE(_frenet_planner, m) {
         .def(
             "__init__",
             [](ObstacleBox* self, double s, double d, double half_s, double half_d,
-               double radius) { new (self) ObstacleBox{s, d, half_s, half_d, radius}; },
+               double radius, double t_start, double t_end) {
+                new (self) ObstacleBox{s, d, half_s, half_d, radius, t_start, t_end};
+            },
             "s"_a = box.s, "d"_a = box.d, "half_s"_a = box.half_s, "half_d"_a = box.half_d,
-            "radius"_a = box.radius)
+            "radius"_a = box.radius, "t_start"_a = box.t_start, "t_end"_a = box.t_end)
         .def_rw("s", &ObstacleBox::s)
         .def_rw("d", &ObstacleBox::d)
         .def_rw("half_s", &ObstacleBox::half_s)
         .def_rw("half_d", &ObstacleBox::half_d)
-        .def_rw("radius", &ObstacleBox::radius);
+        .def_rw("radius", &ObstacleBox::radius)
+        .def_rw("t_start", &ObstacleBox::t_start)
+        .def_rw("t_end", &ObstacleBox::t_end);
 
     const PlannerConfig config;
     nb::class_<PlannerConfig>(m, "PlannerConfig")

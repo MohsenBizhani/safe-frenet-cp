@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace frenet {
@@ -26,7 +27,10 @@ struct FrenetPoint {
     double dd = 0.0;     // lateral velocity dd/dt, needed to preserve heading
 };
 
-// Static obstacle: a box in the (s, d) plane, inflated by `radius`.
+// A box in the (s, d) plane, inflated by `radius`, that blocks only during
+// [t_start, t_end] (closed, in seconds on the planner timeline, where t = 0 is
+// the start state). The defaults block for the whole horizon. A moving agent is
+// a sequence of boxes with consecutive windows.
 // The ego is treated as a point, so `radius` (or the half extents) must cover
 // the ego footprint in addition to the conformal tube radius.
 struct ObstacleBox {
@@ -35,6 +39,8 @@ struct ObstacleBox {
     double half_s = 0.0;
     double half_d = 0.0;
     double radius = 0.0;
+    double t_start = 0.0;
+    double t_end = std::numeric_limits<double>::infinity();
 };
 
 struct PlannerConfig {
@@ -51,7 +57,7 @@ struct PlanResult {
     // no reference line; frenet_to_cartesian takes curvature from the reference.
     std::vector<FrenetPoint> best_trajectory;
     double cost = 0.0;
-    double slack_violation = 0.0;  // deepest obstacle penetration, meters
+    double slack_violation = 0.0;  // deepest penetration of an active obstacle, meters
     bool feasible = false;         // no penetration and within kinematic limits
 };
 
