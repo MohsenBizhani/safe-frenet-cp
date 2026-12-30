@@ -16,7 +16,8 @@ from scenario_factory import write_ids_csv, write_split
 
 from src.data.build_cache import build_split
 from src.predictor.hivt_lite import HiVTLite
-from src.predictor.train import EXIT_STOPPED, compute_deadline, lr_factor, main
+from src.predictor.hivt_lite_map import HiVTLiteMap
+from src.predictor.train import EXIT_STOPPED, compute_deadline, lr_factor, main, subset_rows
 from src.runtime.checkpoint import CheckpointError, load_checkpoint, prev_path
 
 TRAIN_IDS = [f"t{i}" for i in range(5)]
@@ -187,3 +188,51 @@ def test_timing_and_memory_logs(data, tmp_path):
     assert ("eval", "inference") in pairs
     assert {("checkpoint", s) for s in ("serialize", "fsync", "replace")} <= pairs
     assert all(math.isfinite(line.get("mean_s", 0.0)) for line in lines)
+
+
+@pytest.mark.parametrize("accum", [1, 2])
+def test_map_model_resume_is_bit_identical(data, tmp_path, accum):
+    extra = [
+        "--model=hivt_lite_map",
+        f"--grad-accum={accum}",
+        "--lr-schedule=step",
+        "--warmup-epochs=0.5",
+    ]
+    full_dir, split_dir = tmp_path / "full", tmp_path / "split"
+    assert main(_args(data, full_dir, *extra, cache=True)) == 0
+    # 3 micro-batches per epoch: with accum=2 the optimizer steps after batches 2 and 3.
+    assert main(_args(data, split_dir, *extra, "--max-steps-this-run=1", cache=True)) == 3
+    state = _final_state(split_dir)
+    assert state["next_batch"] == accum and state["global_step"] == 1
+    assert state["model_name"] == "hivt_lite_map" and state["model_config"]["head"] == "oriented"
+    assert main(_args(data, split_dir, *extra, "--resume=auto", cache=True)) == 0
+    full, split = _final_state(full_dir), _final_state(split_dir)
+    assert full["global_step"] == split["global_step"] == (6 if accum == 1 else 4)
+    for name, tensor in full["model_state_dict"].items():
+        assert torch.equal(tensor, split["model_state_dict"][name]), name
+    best = torch.load(full_dir / "best_hivt_lite_map.pt", weights_only=True)
+    assert best["model_name"] == "hivt_lite_map"
+    HiVTLiteMap(**best["model_config"]).load_state_dict(best["model_state_dict"])
+
+
+def test_map_model_needs_the_cache(data, tmp_path):
+    with pytest.raises(SystemExit):
+        main(_args(data, tmp_path / "run", "--model=hivt_lite_map"))
+
+
+def test_subset_rows_are_a_stable_hash_subset():
+    ids = [f"id{i}" for i in range(4000)]
+    rows = subset_rows(ids, 0.25, seed=7)
+    assert abs(len(rows) - 1000) < 100
+    assert rows == sorted(rows)
+    shuffled = list(reversed(ids))
+    picked = {shuffled[r] for r in subset_rows(shuffled, 0.25, seed=7)}
+    assert picked == {ids[r] for r in rows}
+    assert subset_rows(ids, 0.25, seed=8) != rows
+
+
+def test_train_subset_fraction(data, tmp_path, capsys):
+    args = _args(data, tmp_path / "run", "--epochs=1", "--train-subset-fraction=0.5", cache=True)
+    assert main(args) == 0
+    expected = len(subset_rows(TRAIN_IDS, 0.5, seed=7))
+    assert f"train={expected} " in capsys.readouterr().out
