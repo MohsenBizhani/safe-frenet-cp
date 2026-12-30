@@ -1,4 +1,5 @@
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
@@ -66,6 +67,9 @@ def test_mcnemar_exact():
     assert (result["b_new_only"], result["c_old_only"]) == (10, 2)
     assert result["p_value"] == pytest.approx(0.038574, abs=1e-6)  # 2 * P(X <= 2), n=12
     assert study.mcnemar_exact(new, new)["p_value"] == 1.0
+    huge = study.mcnemar_exact(np.ones(1362, bool), np.zeros(1362, bool))
+    assert huge["p_value"] == 0.0  # underflows, as in the G1 report
+    assert huge["log10_p_value"] == pytest.approx(1362 * -math.log10(2) + math.log10(2))
 
 
 def test_bootstrap_and_holm():

@@ -264,8 +264,18 @@ def mcnemar_exact(new, old) -> dict:
     new, old = np.asarray(new, dtype=bool), np.asarray(old, dtype=bool)
     b, c = int((new & ~old).sum()), int((~new & old).sum())
     n = b + c
-    p = 1.0 if n == 0 else min(1.0, 2.0 * binom_cdf(min(b, c), n, 0.5))
-    return {"b_new_only": b, "c_old_only": c, "p_value": p}
+    if n == 0:
+        return {"b_new_only": b, "c_old_only": c, "p_value": 1.0, "log10_p_value": 0.0}
+    # log10 as well: with large n the p-value underflows to 0.0 in double precision.
+    logs = _log_binom_pmf(np.arange(min(b, c) + 1), n, 0.5)
+    top = logs.max()
+    log_p = min(0.0, math.log(2.0) + top + math.log(np.exp(logs - top).sum()))
+    return {
+        "b_new_only": b,
+        "c_old_only": c,
+        "p_value": math.exp(log_p),
+        "log10_p_value": log_p / math.log(10.0),
+    }
 
 
 def paired_bootstrap_upper(new, old, resamples=10_000, level=0.95, seed=0) -> float:

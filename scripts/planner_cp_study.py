@@ -408,7 +408,7 @@ def markdown_report(report: dict) -> str:
         (
             f"- {primary['comparison']}: feasible {primary['feasible_rate_new']:.4f} vs "
             f"{primary['feasible_rate_baseline']:.4f} (Δ {100 * primary['delta_feasible_rate']:+.2f} pp, "
-            f"exact McNemar p = {primary['mcnemar']['p_value']:.3g})"
+            f"exact McNemar log10 p = {primary['mcnemar']['log10_p_value']:.1f})"
         ),
         (
             f"- true overlap {primary['true_overlap_rate_new']:.4f} vs "

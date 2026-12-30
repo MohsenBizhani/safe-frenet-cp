@@ -1,6 +1,6 @@
 # Tasks: planner-native conformal tubes + HiVT-Lite-Map
 
-Status: **M0 done (G0 passed); M1 code done, G1 run pending** on branch `feat/planner-native-cp` (from `main` at `cd4b0f1`).
+Status: **M0 and M1 done (G0 and G1 passed, merged at `bfca94e`); M2a in progress on `feat/hivt-lite-map`** on branch `feat/planner-native-cp` (from `main` at `cd4b0f1`).
 PRs follow milestone boundaries.
 
 Each task lists the requirements it covers. A gate blocks every later milestone until it
@@ -71,8 +71,15 @@ passes or you decide otherwise.
   resumable planner runs, the metrics of R9.2, McNemar, paired bootstrap, Clopper–Pearson,
   Holm, curves, Markdown and JSON report. Refuses `val_final` without preregistration.
   _R1.4, R7.6, R9.1–R9.4_
-- [ ] 1.6 (commands in `docs/m1_runbook.md`) **Gate G1:** run the study on `val_dev` and
-  report the primary comparison. If it
+- [x] 1.6 (commands in `docs/m1_runbook.md`) **Gate G1:** run the study on `val_dev` and
+  report the primary comparison.
+  **Passed** (12,439 eligible `val_dev` scenarios; calibration n = 19,890; checkpoint
+  SHA-256 `2c242d9193711b6f…`): PN-T-sugeno@0.1 vs ISO-P-sugeno@0.1 `feasible_rate`
+  0.8518 vs 0.7423 (Δ +10.95 pp; McNemar b = 1362, c = 0, p below double precision),
+  `true_overlap_rate` 0.0203 vs 0.0282 (one-sided 95% upper bound of Δ −0.64 pp, margin
+  +0.5 pp), PN-T coverage 0.9022 [0.8969, 0.9074]. Whole study 4.4 min (planning 3.9 min,
+  12 workers). Exploratory: PN-T-none@0.1 reached 0.8570 feasible, 0.0199 overlap,
+  coverage 0.9051 [0.8999, 0.9102], so Sugeno weighting did not help on `val_dev`. If it
   fails, stop (or record your decision in the +2 to +5 pp band).
 
 ## M2a — HiVT-Lite-Map on the 25% subset (≈ 5–6 GPU-h)
