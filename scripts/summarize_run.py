@@ -5,7 +5,8 @@
 Prints per-substage means, the memory peaks, the projected time of one epoch on
 full ``train_fit`` and the G2a checks: reserved VRAM <= 5.0 GB, free VRAM >= 0.75 GB
 at every sample, projected full epoch <= 30 min and the last ``val_dev`` minFDE6
-<= 1.75.
+<= 2.709 m, the score of HiVT-Lite on the same 25% subset and 20-epoch schedule
+(requirements.md, G2a; revised from 1.75 after M2a). ``--gate-min-fde6`` overrides it.
 """
 
 from __future__ import annotations
@@ -17,10 +18,12 @@ from collections import defaultdict
 from pathlib import Path
 
 FULL_TRAIN_ROWS = 180_018
-GATE = {"max_reserved_gb": 5.0, "min_free_gb": 0.75, "epoch_minutes": 30.0, "minFDE6": 1.75}
+GATE = {"max_reserved_gb": 5.0, "min_free_gb": 0.75, "epoch_minutes": 30.0, "minFDE6": 2.709}
 
 
-def summarize(run_dir: Path, full_rows: int = FULL_TRAIN_ROWS) -> dict:
+def summarize(
+    run_dir: Path, full_rows: int = FULL_TRAIN_ROWS, gate_min_fde6: float = GATE["minFDE6"]
+) -> dict:
     lines = [
         json.loads(line)
         for line in (run_dir / "timing.jsonl").read_text(encoding="utf-8").splitlines()
@@ -60,8 +63,9 @@ def summarize(run_dir: Path, full_rows: int = FULL_TRAIN_ROWS) -> dict:
         and report["max_reserved_gb"] <= GATE["max_reserved_gb"],
         "free": report["min_free_gb"] is not None and report["min_free_gb"] >= GATE["min_free_gb"],
         "epoch_time": epoch_minutes <= GATE["epoch_minutes"],
-        "minFDE6": bool(history) and history[-1]["minFDE6"] <= GATE["minFDE6"],
+        "minFDE6": bool(history) and history[-1]["minFDE6"] <= gate_min_fde6,
     }
+    report["g2a_min_fde6_threshold"] = gate_min_fde6
     report["g2a_checks"] = checks
     report["g2a"] = "PASS" if all(checks.values()) else "FAIL"
     return report
@@ -71,8 +75,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("run_dir", type=Path)
     parser.add_argument("--full-rows", type=int, default=FULL_TRAIN_ROWS)
+    parser.add_argument("--gate-min-fde6", type=float, default=GATE["minFDE6"])
     args = parser.parse_args(argv)
-    report = summarize(args.run_dir, args.full_rows)
+    report = summarize(args.run_dir, args.full_rows, args.gate_min_fde6)
     print(json.dumps(report, indent=2))
     return 0
 
