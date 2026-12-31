@@ -123,3 +123,107 @@ Decision rules (val_dev):
 - Between 2.709 and 2.953: one more subset run, focal-only (`--other-agent-weight 0`) or
   the 0.1 m scale floor, chosen by which bins still lag.
 - 2.953 or worse: stop and re-examine before any long run.
+
+## Result of `m2a_fix1` and the remaining slow-agent deficit
+
+`m2a_fix1` (F1–F3) on `val_dev`, diagnose_m2a in float32 (training log in bf16):
+
+| Metric | `m2a_oriented` | HiVT-Lite (same data) | `m2a_fix1` |
+|---|---|---|---|
+| minFDE6 | 2.953 | 2.710 (bf16 2.709) | 2.707 (bf16 2.702) |
+| brier-minFDE6 | 3.481 | 3.354 | 3.237 |
+| mean (1 − p_best)², = brier − minFDE6 | 0.528 | 0.644 | 0.530 |
+| minADE6 / MR6 | 1.177 / 0.409 | 1.137 / 0.385 | 1.110 / 0.375 |
+
+- Gate G2a passes as specified (2.702 ≤ 2.709 in the training log), by a margin that is
+  within run-to-run noise. On trajectories `m2a_fix1` ties HiVT-Lite.
+- Brier decomposes as minFDE6 + mean (1 − p_best)². The gain over HiVT-Lite comes
+  entirely from mode probabilities (0.530 against 0.644), which reflects the different
+  classification loss (the brier term on the min-FDE mode against CE on the ADE winner),
+  not the map. The gain over `m2a_oriented` comes entirely from minFDE6. To lower brier
+  substantially, minFDE6 has to drop.
+- minFDE6 ties because two large effects cancel: +0.227 m lost on endpoints within 25 m
+  (0–10 m: 1.509 against 1.014; 10–25 m: 4.331 against 3.562) and −0.230 m gained beyond
+  25 m. Matching HiVT-Lite below 25 m while keeping the far bins would give about 2.48.
+
+### Cause: a "stays put" prior from the non-focal agents
+
+Real data, 300 `train_fit` scenarios (model-free; `diagnose_m2a.py` D10 reports the same
+on `val_dev` and on the training rows of a run):
+
+| Predicted agents | Stationary, stays | Stationary, starts | Creeping (0.5–2 m/s) | Slowing | Moving |
+|---|---|---|---|---|---|
+| Focal (1 per scene) | 3.0% | 9.0% | 12.3% | 5.7% | 70.0% |
+| Non-focal scored tracks (2.61 per scene) | 70.4% | 6.8% | 4.5% | 2.8% | 15.6% |
+
+- Agents stationary at t = 49 (< 0.5 m/s) move more than 2 m in the next 6 s in 75% of
+  focal cases but only 8.8% of non-focal cases (mostly parked vehicles). AV2 selects
+  focal tracks for being interesting over the whole 11 s, so a stopped focal agent
+  usually starts.
+- With `--other-agent-weight 0.5`, stationary agents carry 48.9% of the loss weight, and in
+  the weighted training data they start in only 15.8% of cases. Agents whose 6 s
+  displacement is below 10 m carry 52.9% of the loss. Focal-only training (HiVT-Lite, and
+  `--other-agent-weight 0`) gives 12.0%, a 75% start rate, and 18.3%.
+- This explains the pattern. The deficit is confined to endpoints within 25 m, where
+  starters and creepers end. Collapse is concentrated in the 0–10 m bin (11.7% against
+  0.2% at 25–50 m): all six modes "stay". HiVT-Lite, trained on focal agents only, has
+  no deficit there.
+- The mode-query similarity is not the cause. The slow bins have the most distinct
+  queries (cosine 0.77–0.78) and the most collapse; the decoder maps distinct queries to
+  one "stay" trajectory.
+- Parked agents predicted with tiny scales also get a location gradient amplified by 1/b.
+  D9 now reports the share of the regression gradient that stationary agents carry.
+
+### Dead modes
+
+- The (1 − p_best)² term is the same for `m2a_oriented` and `m2a_fix1` (0.528 against
+  0.530), so the rise in dead modes (6.4% → 8.7%) did not cost brier.
+- The loss's brier term rewards near-zero probability on unlikely modes, so some dead
+  modes are what the metric rewards. They cost brier only when the best mode is one of
+  them; D6 now reports that fraction ("best mode dead").
+
+### Ranking of the candidate levers
+
+1. **Focal-only (`--other-agent-weight 0`).** Removes the wrong prior and the parked-agent
+   share of the gradient. No code. Next experiment.
+2. **Scale floor 0.1 m** (QCNet's). HiVT-Lite has the same small scales (16.5% below 5 cm at
+   1 s) and is fine on slow agents, so the floor is not what separates the models. With
+   focal-only, parked agents drop from 49% to 12% of the loss anyway. Next if D9 shows
+   stationary agents still dominate the gradient. Needs a one-line `--min-scale` flag.
+3. **Clip threshold or learning rate.** Every step is clipped (norm about 27 against 5).
+   AdamW normalizes the overall gradient scale, so a roughly constant clip factor mostly
+   cancels; changing it only reweights batches. Low expected value.
+4. **Embedding init 0.02.** The map is used heavily (+61% without it) and geometry tokens
+   are diverse (cosine 0.52). Low expected value.
+
+### Experiment `m2a_fix2_focal` (task 2.8)
+
+`m2a_fix1` plus `--other-agent-weight 0`, otherwise identical.
+
+Predictions, stated before the run (estimates):
+
+- The 0–10 m and 10–25 m bins move most of the way to HiVT-Lite (1.01 and 3.56).
+- MR6 of "stationary, starts" and "creeping" focal agents drops; collapse in the 0–10 m
+  bin falls well below 11.7%.
+- Bins beyond 25 m stay within about 3% of `m2a_fix1`.
+- Overall minFDE6 about 2.50–2.60 and brier about 3.0–3.1.
+
+Decision rules (`val_dev`, float32 values from `diagnose_m2a.py`):
+
+- brier-minFDE6 ≤ 3.187 (`m2a_fix1` − 0.05) and minFDE6 ≤ 2.707: M2b uses focal-only.
+- The slow bins recover but the far bins lose enough that brier drops by less than 0.05:
+  the non-focal supervision was helping moving agents. Next: keep `--other-agent-weight
+  0.5` and add a focal/scored role embedding from `agent_category`, so the model can learn
+  the focal-specific prior without discarding data (code change).
+- The slow bins do not recover: the prior is not the cause. Next: the 0.1 m scale floor,
+  guided by D9.
+
+Caveat for the paper: the "stopped focal agents usually start" prior comes from AV2's
+focal selection, which uses the future. Focal-only training (here and in HiVT-Lite)
+learns it. It is legitimate for the AV2 protocol and for a planner study evaluated on
+focal agents, but it is dataset-specific.
+
+Scale: subset results rank configurations. They do not predict absolute full-scale
+numbers. The subset runs see about 0.9 M scenario passes, M2b about 7.2 M, and EMP's
+reported val minFDE6 of 1.39 used about 12 M. HiVT-Lite went from 2.709 (25%, 20 epochs)
+to 2.254 (all of `train_fit`, 30 epochs).

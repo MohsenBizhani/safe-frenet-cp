@@ -119,12 +119,19 @@ passes or you decide otherwise.
   +73% with a wrong map). The whole gap to HiVT-Lite comes from endpoints within 25 m
   (+0.31 m), while the map model is better at 50–80 m. Dead modes 6.4% against 0.1%,
   collapsed 3.7% against 0.0%. Details and the per-bin table: `docs/m2a_audit.md`.
-- [ ] 2.7 Fix experiment `m2a_fix1` (`docs/m2a_audit.md`, command in `docs/m2a_runbook.md`):
+- [x] 2.7 Fix experiment `m2a_fix1` (`docs/m2a_audit.md`, command in `docs/m2a_runbook.md`):
   `--mode-query concat --agent-neighbors all_agents --decoder-knn 192`, otherwise identical
   to `m2a_oriented`. Compare with 2.953 (M2a) and 2.709 (HiVT-Lite, same data); decision
   rules in the audit. G2a passes if `val_dev` minFDE6 ≤ 2.709 m and the resource checks pass.
-  `scripts/summarize_run.py` still prints its verdict against 1.75 until its constant is
-  updated (code changes are on hold until the `m2a_fix1` results are in).
+  **Done; G2a passes.** `val_dev` minFDE6 2.702 (training log, bf16) / 2.707 (fp32),
+  brier-minFDE6 3.237, minADE6 1.110, MR6 0.375. Reserved VRAM 4.29 GB, min free 0.78 GB,
+  projected full epoch 22.6 min. The minFDE6 margin over HiVT-Lite is within noise: the
+  map model loses 0.227 m on endpoints within 25 m and gains 0.230 m beyond. The brier
+  gain over HiVT-Lite is all in mode probabilities. `summarize_run.py` now checks 2.709.
+- [ ] 2.8 Slow-agent deficit: motion diagnostics (D10, D9 stationary/moving gradient, D6
+  best mode dead) on `m2a_fix1` and HiVT-Lite, then `m2a_fix2_focal` (`m2a_fix1` +
+  `--other-agent-weight 0`). Cause, predictions and decision rules: `docs/m2a_audit.md`;
+  commands: `docs/m2a_runbook.md` §2.8.
 
 ## M3a — Post-hoc study on the subset models (CPU)
 

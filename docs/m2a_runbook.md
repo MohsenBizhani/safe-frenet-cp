@@ -103,3 +103,47 @@ python scripts/diagnose_m2a.py --checkpoint runs/m2a_fix1/final.pt
 Expected about 2.1 h and about 3.7–3.9 GB reserved VRAM. If it runs out of memory,
 close other GPU applications, or rerun with `--decoder-knn 128` (still 98% endpoint-lane
 coverage) in a new `--save-dir`.
+
+## 2.8 Slow-agent investigation and the focal-only run `m2a_fix2_focal`
+
+Background: `docs/m2a_audit.md`, "Result of `m2a_fix1`". After `git pull`:
+
+1. Motion diagnostics on the two existing models (GPU, about 4 min and 1 min). These add
+   D10 (focal agents by motion category, and the motion mix the training loss saw),
+   the stationary/moving split of the regression gradient (D9) and the "best mode dead"
+   rate (D6).
+
+```powershell
+python scripts/diagnose_m2a.py --checkpoint runs/m2a_fix1/final.pt --no-bf16 --no-ablation --out runs/m2a_fix1/diagnosis_motion.json
+python scripts/diagnose_m2a.py --checkpoint runs/m2a_hivt_lite_subset/final.pt --no-bf16 --out runs/m2a_hivt_lite_subset/diagnosis_motion.json
+```
+
+   Go on to step 2 if most of the `m2a_fix1` excess over HiVT-Lite in the D10 lines is in
+   `still_starts` and `creeping`. If it is mostly in `slowing` or `moving`, send me the D10
+   lines first: the prior is then not the main cause.
+
+2. The focal-only run (GPU, about 2 h), identical to `m2a_fix1` except
+   `--other-agent-weight 0`:
+
+```powershell
+python -m src.predictor.train --model hivt_lite_map --head oriented --mode-query concat --agent-neighbors all_agents --agent-map-knn 32 --decoder-knn 192 --other-agent-weight 0 --cache-dir cache --train-subset-fraction 0.25 --train-subset-seed 7 --epochs 20 --batch-size 32 --grad-accum 2 --lr 1e-3 --lr-schedule step --warmup-epochs 3 --min-lr-ratio 0.01 --amp bf16 --num-workers 6 --select last --save-dir runs/m2a_fix2_focal --resume auto --stop-at 13:40 --checkpoint-minutes 20
+python scripts/summarize_run.py runs/m2a_fix2_focal
+python scripts/diagnose_m2a.py --checkpoint runs/m2a_fix2_focal/final.pt
+```
+
+   Decision rules are in the audit. `summarize_run.py` now checks G2a against 2.709 m.
+
+3. Optional, while step 2 trains: M3a (Gate G3a and the head rule) is still due before M2b.
+   Export first (GPU, about 2 min per model), then start step 2, then run the CPU study
+   with 8 workers so that training keeps its CPU headroom:
+
+```powershell
+python scripts/export_predictions.py --checkpoint runs/m2a_fix1/final.pt --cache-dir cache --split train_calibration
+python scripts/export_predictions.py --checkpoint runs/m2a_fix1/final.pt --cache-dir cache --split val_dev
+python scripts/planner_cp_study.py --checkpoint runs/m2a_fix1/final.pt --cache-dir cache --eval-split val_dev --workers 8 --out-dir runs/m3a_fix1
+```
+
+   Repeat for `runs/m2a_oriented/final.pt` and `runs/m2a_isotropic/final.pt` (out dirs
+   `runs/m3a_oriented`, `runs/m3a_isotropic`) for the head rule: keep the oriented head if
+   its PN-T-sugeno@0.1 `mean_half_d_window11_m` is at least 10% below the isotropic one.
+   In each `report.md` the "Gate G1" verdict line applies the G3a thresholds.
