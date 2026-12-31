@@ -97,8 +97,19 @@ passes or you decide otherwise.
   `--grad-accum`, `--train-subset-fraction/--train-subset-seed`, `--weight-decay`; resume is
   bit-identical with gradient accumulation (CPU test); export and the planner study accept
   the new checkpoints. Before 2.4: rerun the G0 training kill test (runbook D.1–D.3).
-- [ ] 2.4 Two subset runs (oriented and isotropic head), 20 epochs each, `--stop-at 13:40`.
-- [ ] 2.5 **Gate G2a** (memory, time projection, `val_dev` minFDE6 ≤ 1.75).
+- [x] 2.4 Two subset runs (oriented and isotropic head), 20 epochs each, `--stop-at 13:40`.
+- [x] 2.5 **Gate G2a** (memory, time projection, `val_dev` minFDE6 ≤ 1.75).
+  **Failed on accuracy.** 25% subset (44,960 scenarios), 20 epochs, effective batch 64:
+  `val_dev` minFDE6 2.953 oriented / 3.088 isotropic (minADE6 1.178 / 1.204, MR6 0.408 /
+  0.412). Reserved VRAM 3.39 GB (pass). Projected full epoch 19.7 / 19.4 min (pass). Free
+  VRAM 0.49 GB on the oriented run (fail; reserved memory was identical on both runs, so
+  the desktop used it). The 2.3 profile measured 3.375 GB reserved and 17.4 min per epoch.
+  A `KeyboardInterrupt` and `--resume auto` at epoch 14 worked cleanly.
+- [ ] 2.6 Diagnosis before M2b (`docs/m2a_audit.md`, commands in `docs/m2a_runbook.md`):
+  `scripts/diagnose_m2a.py` D0–D9 on both subset checkpoints, plus D3, HiVT-Lite on the
+  same subset and schedule (running).
+- [ ] 2.7 Fix the causes the diagnosis confirms, then one 25% subset run against the 2.95
+  reference before starting M2b.
 
 ## M3a — Post-hoc study on the subset models (CPU)
 

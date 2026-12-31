@@ -61,3 +61,22 @@ python scripts/summarize_run.py runs/m2a_isotropic
 Pass: reserved VRAM ≤ 5.0 GB and free VRAM ≥ 0.75 GB at every sample, projected full
 `train_fit` epoch ≤ 30 min, last `val_dev` minFDE6 ≤ 1.75. Send back both outputs and
 `runs/m2a_*/final.pt` stays on your machine for M3a.
+
+## 2.6 Diagnosis before M2b (G2a failed on accuracy)
+
+Background and the code audit: `docs/m2a_audit.md`. Inference only, plus about 20 backward
+passes for D9; a few minutes per checkpoint on the RTX 4060.
+
+```powershell
+python scripts/diagnose_m2a.py --checkpoint runs/m2a_oriented/final.pt
+python scripts/diagnose_m2a.py --checkpoint runs/m2a_isotropic/final.pt
+python scripts/diagnose_m2a.py --checkpoint runs/m2a_hivt_lite_subset/final.pt
+```
+
+Each run writes `diagnosis.json` next to the checkpoint and prints a summary with
+heuristic flags. The training subset and loss weights come from the run's
+`metrics.json`. For a quicker first look add `--no-bf16 --grad-batches 0`.
+`--model-free` runs only the map geometry (D4) and the kinematic reference (D8),
+without a checkpoint.
+
+Send back the three console summaries (or the `diagnosis.json` files).
