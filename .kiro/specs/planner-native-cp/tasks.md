@@ -107,7 +107,13 @@ passes or you decide otherwise.
   A `KeyboardInterrupt` and `--resume auto` at epoch 14 worked cleanly.
 - [ ] 2.6 Diagnosis before M2b (`docs/m2a_audit.md`, commands in `docs/m2a_runbook.md`):
   `scripts/diagnose_m2a.py` D0–D9 on both subset checkpoints, plus D3, HiVT-Lite on the
-  same subset and schedule (running).
+  same subset and schedule.
+  D3 done: HiVT-Lite on the same 25% subset and schedule reaches `val_dev` minFDE6 2.709 /
+  MR6 0.385 (minADE6 1.137), better than HiVT-Lite-Map (2.953 / 0.408). At equal data
+  and schedule the map model is 9% worse. HiVT-Lite diagnosis: val/seen minFDE6 1.04 and
+  unseen train 2.645, so no overfitting; 86% of the 1/b weight falls on 0–2 s, but the
+  regression gradient norm splits 43/28.5/28.5% over 0–2/2–4/4–6 s. The map-model
+  diagnoses wait on the D9 cuDNN fix.
 - [ ] 2.7 Fix the causes the diagnosis confirms, then one 25% subset run against the 2.95
   reference before starting M2b.
 
