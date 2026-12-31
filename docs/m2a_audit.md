@@ -48,3 +48,78 @@ repeats every measurement on all of `val_dev` with the trained models.
 - **D5:** refinement that does not beat the proposals, or a high winner mismatch, points
   to S4.
 - Any fix gets one 25% subset run (about 1.8 h) against the 2.95 reference before M2b.
+
+## Diagnosis results on `val_dev` (12,439 scenarios)
+
+Three checkpoints, all trained on the same 25% subset with the same 20-epoch schedule:
+HiVT-Lite-Map oriented (2.953), isotropic (3.086) and the map-free HiVT-Lite (2.709).
+
+- **No overfitting.** val/seen minFDE6 is 1.04 for all three, and unseen `train_fit` rows
+  score close to `val_dev`.
+- **The map is used.** Without the map minFDE6 rises 27% (oriented) and 31% (isotropic).
+  With another scenario's map it rises 73% and 66%. The map branch works.
+- **The whole gap to HiVT-Lite comes from slow agents.** Oriented map model vs HiVT-Lite,
+  by distance to the true endpoint:
+
+  | Endpoint distance | Share | Map model | HiVT-Lite | Contribution to the 0.244 m gap |
+  |---|---|---|---|---|
+  | 0–10 m | 19.0% | 1.578 (MR6 0.269) | 1.014 (MR6 0.118) | +0.107 m |
+  | 10–25 m | 17.3% | 4.725 (MR6 0.599) | 3.562 (MR6 0.521) | +0.201 m |
+  | 25–50 m | 31.7% | 3.681 | 3.724 | −0.014 m |
+  | 50–80 m | 24.6% | 2.030 | 2.252 | −0.055 m |
+  | 80 m+ | 7.4% | 2.282 | 2.237 | +0.003 m |
+
+  In the 0–25 m bins the endpoint lane is in view 95–99.5% of the time, so S1 does not
+  cause the deficit. S1 matters beyond 50 m, where minFDE6 with the endpoint lane in view
+  is 1.855 against 2.108 out of view (50–80 m), and 2.094 against 2.331 (80 m+).
+- **Modes are less healthy than HiVT-Lite's.** Dead modes (p < 0.01) are 6.4% against
+  0.1%, and collapsed scenarios (all endpoints within 2 m) 3.7% against 0.0%. A slow agent
+  that starts moving is missed when every mode says "stay": MR6 at 0–10 m is 2.3× HiVT-Lite's.
+- **S2 is shared, not a differentiator.** The 1/b share on 0–2 s is 84% for the map model
+  and 86% for HiVT-Lite. The regression gradient splits 42/32/26% and 43/28.5/28.5% over
+  0–2/2–4/4–6 s. Calibration at 5–6 s is good for all three (error/scale 1.02–1.13). Every
+  model exceeds the 5.0 clip on every step. Both are deferred, because they cannot explain
+  why the map model loses to HiVT-Lite.
+- **S3 is real but secondary.** Categorical embeddings are 2× the map geometry part after
+  training (26.0 against 12.6), but geometry tokens are diverse (cosine 0.53) and the map
+  is clearly used.
+- **Refinement is weak, not harmful.** Oriented: 3.041 → 2.953 (better in 54%). Isotropic:
+  3.086 → 3.086 (50/50, effectively no change).
+
+### New findings from the diagnosis
+
+| # | Finding | Evidence |
+|---|---|---|
+| S10 | Mode queries are the agent token plus a mode embedding. After training the agent's temporal part has a norm of about 57, against about 10 for the mode embedding, so the 6 queries start nearly alike. HiVT-Lite concatenates `[agent; mode]` before an MLP and has healthy modes. QCNet uses the mode embedding alone as the query and reaches the agent through attention. | Dead and collapsed modes above; `diagnose_m2a.py` now reports the decoder queries' cosine (D6) and dead and collapsed rates per endpoint bin (D4). |
+| S11 | Interaction is thinner than HiVT-Lite's. With kNN over agents and map elements together, the focal agent attends to a median of 9 of its 32 agents (p10 4, p90 17) in fusion, and each agent token to 10. HiVT-Lite attends to all of them in every layer. Slow agents' futures (queues, yielding, starting) depend most on other agents. | Real data, 300 `train_fit` scenarios; D4 now reports it on `val_dev`. |
+
+## Fix experiment `m2a_fix1` (task 2.7)
+
+The fixes are new `HiVTLiteMap` options. The defaults reproduce the M2a model exactly:
+same parameters, identical outputs on the old checkpoints, and a strict `load_state_dict`.
+
+| Fix | Flag | Targets |
+|---|---|---|
+| F1: mode queries from `[LayerNorm(agent token); mode embedding]` through an MLP | `--mode-query concat` | S10: dead and collapsed modes, slow-agent misses |
+| F2: every agent attends to all 32 agent slots plus its 32 nearest map elements; map tokens keep their 32 nearest tokens | `--agent-neighbors all_agents --agent-map-knn 32` | S11: interaction bandwidth |
+| F3: the decoder attends to every valid token (32 + 160) | `--decoder-knn 192` | S1: endpoint lanes beyond the 48-token view |
+
+Cost, measured on the CPU with real data: +3.6% parameters (2.85 M), +14% tensors saved
+for backward (about 3.7 GB instead of 3.27 GB allocated), +20% time per step (about 24
+min per full `train_fit` epoch).
+
+Deliberately left out, so that the run tests one hypothesis (an architectural deficit on
+slow agents):
+
+- scale floor 0.1 m and the clip threshold (S2, shared with HiVT-Lite);
+- embedding init (S3);
+- focal-only supervision. Non-focal agents carry about 57% of the loss weight and are
+  mostly easy (minFDE6 0.83), so this is the next suspect if slow agents still lag.
+
+Decision rules (val_dev):
+
+- minFDE6 below 2.709, with the 0–25 m bins at or below HiVT-Lite's and 50–80 m at or
+  below 2.03: the deficit was architectural. Go to M2b with this configuration.
+- Between 2.709 and 2.953: one more subset run, focal-only (`--other-agent-weight 0`) or
+  the 0.1 m scale floor, chosen by which bins still lag.
+- 2.953 or worse: stop and re-examine before any long run.

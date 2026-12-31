@@ -105,7 +105,7 @@ passes or you decide otherwise.
   VRAM 0.49 GB on the oriented run (fail; reserved memory was identical on both runs, so
   the desktop used it). The 2.3 profile measured 3.375 GB reserved and 17.4 min per epoch.
   A `KeyboardInterrupt` and `--resume auto` at epoch 14 worked cleanly.
-- [ ] 2.6 Diagnosis before M2b (`docs/m2a_audit.md`, commands in `docs/m2a_runbook.md`):
+- [x] 2.6 Diagnosis before M2b (`docs/m2a_audit.md`, commands in `docs/m2a_runbook.md`):
   `scripts/diagnose_m2a.py` D0–D9 on both subset checkpoints, plus D3, HiVT-Lite on the
   same subset and schedule.
   D3 done: HiVT-Lite on the same 25% subset and schedule reaches `val_dev` minFDE6 2.709 /
@@ -114,8 +114,14 @@ passes or you decide otherwise.
   unseen train 2.645, so no overfitting; 86% of the 1/b weight falls on 0–2 s, but the
   regression gradient norm splits 43/28.5/28.5% over 0–2/2–4/4–6 s. The map-model
   diagnoses wait on the D9 cuDNN fix.
-- [ ] 2.7 Fix the causes the diagnosis confirms, then one 25% subset run against the 2.95
-  reference before starting M2b.
+  Done. No overfitting (val/seen 1.04 for all three). The map is used (+27% without it,
+  +73% with a wrong map). The whole gap to HiVT-Lite comes from endpoints within 25 m
+  (+0.31 m), while the map model is better at 50–80 m. Dead modes 6.4% against 0.1%,
+  collapsed 3.7% against 0.0%. Details and the per-bin table: `docs/m2a_audit.md`.
+- [ ] 2.7 Fix experiment `m2a_fix1` (`docs/m2a_audit.md`, command in `docs/m2a_runbook.md`):
+  `--mode-query concat --agent-neighbors all_agents --decoder-knn 192`, otherwise identical
+  to `m2a_oriented`. Compare with 2.953 (M2a) and 2.709 (HiVT-Lite, same data); decision
+  rules in the audit.
 
 ## M3a — Post-hoc study on the subset models (CPU)
 

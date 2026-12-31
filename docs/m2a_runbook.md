@@ -80,3 +80,24 @@ heuristic flags. The training subset and loss weights come from the run's
 without a checkpoint.
 
 Send back the three console summaries (or the `diagnosis.json` files).
+
+## 2.7 Fix experiment `m2a_fix1`
+
+Optional 1-minute check first, on the existing oriented checkpoint: it reports how alike
+the 6 decoder queries are and where dead and collapsed modes occur (premise of F1).
+
+```powershell
+python scripts/diagnose_m2a.py --checkpoint runs/m2a_oriented/final.pt --no-bf16 --no-ablation --no-train --grad-batches 0 --out runs/m2a_oriented/diagnosis_queries.json
+```
+
+The run: identical to `m2a_oriented` except for the three fixes in `docs/m2a_audit.md`.
+
+```powershell
+python -m src.predictor.train --model hivt_lite_map --head oriented --mode-query concat --agent-neighbors all_agents --agent-map-knn 32 --decoder-knn 192 --cache-dir cache --train-subset-fraction 0.25 --train-subset-seed 7 --epochs 20 --batch-size 32 --grad-accum 2 --lr 1e-3 --lr-schedule step --warmup-epochs 3 --min-lr-ratio 0.01 --amp bf16 --num-workers 6 --select last --save-dir runs/m2a_fix1 --resume auto --stop-at 13:40 --checkpoint-minutes 20
+python scripts/summarize_run.py runs/m2a_fix1
+python scripts/diagnose_m2a.py --checkpoint runs/m2a_fix1/final.pt
+```
+
+Expected about 2.1 h and about 3.7–3.9 GB reserved VRAM. If it runs out of memory,
+close other GPU applications, or rerun with `--decoder-knn 128` (still 98% endpoint-lane
+coverage) in a new `--save-dir`.
