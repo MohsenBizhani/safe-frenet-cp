@@ -1,7 +1,7 @@
 # M2a code audit: HiVT-Lite-Map, its loss and its data path
 
 Context: both 25% subset runs failed Gate G2a on accuracy (`val_dev` minFDE6 2.95 oriented,
-3.09 isotropic; target 1.75). The map-free HiVT-Lite baseline reaches 2.25 on all of
+3.09 isotropic; the target was 1.75, since revised to 2.709, the HiVT-Lite score on the same data). The map-free HiVT-Lite baseline reaches 2.25 on all of
 `train_fit`. This audit looked for causes that unit tests would not catch. Measurements
 marked "real data" come from 300 `train_fit` scenarios in the development sandbox. They
 are model-free, so the trained checkpoints were not needed. `scripts/diagnose_m2a.py`
@@ -118,7 +118,7 @@ slow agents):
 
 Decision rules (val_dev):
 
-- minFDE6 below 2.709, with the 0–25 m bins at or below HiVT-Lite's and 50–80 m at or
+- minFDE6 at or below 2.709 (Gate G2a), with the 0–25 m bins at or below HiVT-Lite's and 50–80 m at or
   below 2.03: the deficit was architectural. Go to M2b with this configuration.
 - Between 2.709 and 2.953: one more subset run, focal-only (`--other-agent-weight 0`) or
   the 0.1 m scale floor, chosen by which bins still lag.

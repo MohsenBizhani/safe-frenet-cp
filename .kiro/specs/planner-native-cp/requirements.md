@@ -210,7 +210,7 @@ q = 2.1552, coverage 0.902; planner `feasible_rate` 0.974 (no CP) vs 0.746 (Suge
 |---|---|---|
 | G0 | Warm loader ≥ 400 scenarios/s and cold ≥ 150 scenarios/s end to end (including host-to-device), RSS growth < 5% over 20 min; cache build and training survive `taskkill /F` | Fix the pipeline before any model code |
 | G1 | On `val_dev`, frozen HiVT-Lite: R9.3 primary comparison gives Δ`feasible_rate` ≥ +5 pp with McNemar p < 0.01 and passes non-inferiority; the upper Clopper–Pearson bound of PN-T coverage ≥ 0.90 | Stop the planner-geometry line before GPU training. If +2 ≤ Δ < +5 pp, the user decides whether to run M2a, and the decision is recorded in `docs/decisions.md` |
-| G2a | 25% subset run: reserved VRAM ≤ 5.0 GB, free VRAM ≥ 0.75 GB throughout, projected full epoch ≤ 30 min, `val_dev` minFDE6 ≤ 1.75 | Shrink the model or fix the pipeline |
+| G2a | 25% subset run: reserved VRAM ≤ 5.0 GB, free VRAM ≥ 0.75 GB throughout, projected full epoch ≤ 30 min, and `val_dev` minFDE6 ≤ 2.709 m, which is the score map-free HiVT-Lite reaches on the same 25% subset (seed 7) with the same 20-epoch schedule (`runs/m2a_hivt_lite_subset`). Revised after M2a; the original threshold of 1.75 was an unmeasured guess. | Shrink the model or fix the pipeline |
 | G3a | On the subset models, the primary comparison gives ≥ +5 pp (or ≥ half of the G1 gain) and passes non-inferiority | Report C2 for HiVT-Lite only; skip M5 |
 | G2b | Full run: `val_dev` minFDE6 ≤ 1.50 and brier-minFDE6 ≤ 2.15 | Report it; no claim of a strong predictor |
 

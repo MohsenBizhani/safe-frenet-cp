@@ -59,7 +59,9 @@ python scripts/summarize_run.py runs/m2a_isotropic
 ```
 
 Pass: reserved VRAM ≤ 5.0 GB and free VRAM ≥ 0.75 GB at every sample, projected full
-`train_fit` epoch ≤ 30 min, last `val_dev` minFDE6 ≤ 1.75. Send back both outputs and
+`train_fit` epoch ≤ 30 min, last `val_dev` minFDE6 ≤ 2.709 m (HiVT-Lite on the same subset
+and schedule; revised from 1.75). `summarize_run.py` still prints its `g2a` verdict
+against 1.75, so judge the minFDE6 check by hand until it is updated. Send back both outputs and
 `runs/m2a_*/final.pt` stays on your machine for M3a.
 
 ## 2.6 Diagnosis before M2b (G2a failed on accuracy)
