@@ -26,6 +26,14 @@ from src.predictor.hivt_lite_map import (
 )
 
 IDS = [f"m{i}" for i in range(6)]
+FIXED = {"mode_query": "concat", "agent_neighbors": "all_agents", "decoder_knn": 192}
+CONFIGS = [
+    {},
+    {"mode_query": "concat"},
+    {"agent_neighbors": "all_agents", "agent_map_knn": 8},
+    {"decoder_knn": 192},
+    FIXED,
+]
 
 
 @pytest.fixture(scope="module")
@@ -88,16 +96,18 @@ def test_input_keys_exclude_targets():
 
 
 @pytest.mark.parametrize("head", ["oriented", "isotropic"])
-def test_rigid_transform_invariance(batch, head):
-    model = _model(head=head)
+@pytest.mark.parametrize("config", CONFIGS, ids=lambda c: "-".join(map(str, c.values())) or "m2a")
+def test_rigid_transform_invariance(batch, head, config):
+    model = _model(head=head, **config)
     reference = _run(model, batch)
     moved = _run(model, _transform(batch, angle=1.1, shift=(250.0, -80.0)))
     for name in ("loc", "scale", "scale_axes", "pi_logits"):
         torch.testing.assert_close(moved[name], reference[name], atol=1e-4, rtol=0)
 
 
-def test_masked_inputs_are_ignored(batch):
-    model = _model()
+@pytest.mark.parametrize("config", CONFIGS, ids=lambda c: "-".join(map(str, c.values())) or "m2a")
+def test_masked_inputs_are_ignored(batch, config):
+    model = _model(**config)
     reference = _run(model, batch)
     noisy = dict(batch)
     garbage = torch.randn_like(batch["agent_hist"]) * 1000
@@ -159,9 +169,10 @@ def test_motion_axes():
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_autocast_backward_is_finite(batch, dtype):
+@pytest.mark.parametrize("config", [{}, FIXED], ids=["m2a", "fixed"])
+def test_autocast_backward_is_finite(batch, dtype, config):
     torch.manual_seed(0)
-    model = HiVTLiteMap().train()
+    model = HiVTLiteMap(**config).train()
     args, kwargs = batch_inputs(batch)
     with torch.autocast("cpu", dtype=dtype, enabled=dtype != torch.float32):
         out = model(*args, **kwargs)
@@ -225,3 +236,65 @@ def test_classification_target_is_the_brier_mode(batch):
     assert losses["best_mode"].tolist() == fde.argmin(1).tolist()
     brier = eval_sugeno_cp.brier_min_fde(loc, out["pi_logits"], fut, mask)
     assert torch.isfinite(brier).all()
+
+
+def test_default_options_reproduce_the_m2a_model(batch):
+    torch.manual_seed(0)
+    explicit = HiVTLiteMap(dropout=0.0, mode_query="add", agent_neighbors="knn").eval()
+    reference = _model()
+    explicit.load_state_dict(reference.state_dict())  # strict: no new parameters
+    for name in ("loc", "scale", "pi_logits"):
+        assert torch.equal(_run(explicit, batch)[name], _run(reference, batch)[name])
+    with pytest.raises(ValueError):
+        HiVTLiteMap(mode_query="other")
+    with pytest.raises(ValueError):
+        HiVTLiteMap(agent_neighbors="other")
+
+
+def test_all_agents_fusion_sees_every_agent(batch, monkeypatch):
+    from src.predictor import hivt_lite_map
+
+    calls = []
+    original = hivt_lite_map.RelativeCrossAttention.forward
+
+    def recording(self, x, context, rel, mask):
+        calls.append((x.shape, mask.clone()))
+        return original(self, x, context, rel, mask)
+
+    monkeypatch.setattr(hivt_lite_map.RelativeCrossAttention, "forward", recording)
+    model = _model(agent_neighbors="all_agents", agent_map_knn=8)
+    _run(model, batch)
+    present = batch["agent_hist_mask"].any(-1)
+    agent_calls = [mask for shape, mask in calls if shape[1] == 32 and mask.dim() == 3]
+    assert len(agent_calls) == 3  # one per fusion layer
+    for mask in agent_calls:
+        assert mask.shape[-1] == 32 + 8
+        # Each agent query sees exactly the present agents, plus up to 8 map elements.
+        assert torch.equal(mask[..., :32], present[:, None, :].expand(-1, 32, -1))
+
+
+def test_concat_mode_queries_have_their_own_input(batch):
+    model = _model(mode_query="concat")
+    assert model.query_init[0].in_features == 2 * 128
+    out = _run(model, batch)
+    assert out["loc"].shape == (len(IDS), 6, 60, 2)
+
+
+def test_full_decoder_view_covers_every_valid_token(batch, monkeypatch):
+    from src.predictor import hivt_lite_map
+
+    calls = []
+    original = hivt_lite_map.knn_indices
+
+    def recording(anchors, valid, k, queries=None):
+        index, mask = original(anchors, valid, k, queries)
+        calls.append((queries, valid, mask))
+        return index, mask
+
+    monkeypatch.setattr(hivt_lite_map, "knn_indices", recording)
+    _run(_model(decoder_knn=192), batch)
+    slots = batch["pred_agent_index"].long()
+    (decoder,) = [c for c in calls if c[0] is not None and c[0].shape == slots.shape]
+    _, valid, mask = decoder
+    # Every predicted agent's decoder context holds every valid token.
+    assert torch.equal(mask.sum(-1), valid.sum(-1, keepdim=True).expand_as(mask[..., 0]))

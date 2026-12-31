@@ -236,3 +236,27 @@ def test_train_subset_fraction(data, tmp_path, capsys):
     assert main(args) == 0
     expected = len(subset_rows(TRAIN_IDS, 0.5, seed=7))
     assert f"train={expected} " in capsys.readouterr().out
+
+
+def test_m2a_fix_flags_reach_the_model_and_resume_exactly(data, tmp_path):
+    fixes = [
+        "--model=hivt_lite_map",
+        "--mode-query=concat",
+        "--agent-neighbors=all_agents",
+        "--agent-map-knn=8",
+        "--decoder-knn=192",
+        "--grad-accum=2",
+    ]
+    full_dir, split_dir = tmp_path / "full", tmp_path / "split"
+    assert main(_args(data, full_dir, *fixes, cache=True)) == 0
+    assert main(_args(data, split_dir, *fixes, "--max-steps-this-run=1", cache=True)) == 3
+    assert main(_args(data, split_dir, *fixes, "--resume=auto", cache=True)) == 0
+    full, split = _final_state(full_dir), _final_state(split_dir)
+    config = full["model_config"]
+    assert (config["mode_query"], config["agent_neighbors"]) == ("concat", "all_agents")
+    assert (config["agent_map_knn"], config["decoder_knn"]) == (8, 192)
+    for name, tensor in full["model_state_dict"].items():
+        assert torch.equal(tensor, split["model_state_dict"][name]), name
+    # A different fix set is a different configuration: resuming it is refused.
+    with pytest.raises(CheckpointError, match="config hash"):
+        main(_args(data, split_dir, "--model=hivt_lite_map", "--resume=auto", cache=True))

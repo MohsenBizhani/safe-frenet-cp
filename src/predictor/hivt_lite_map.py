@@ -16,6 +16,18 @@ Design (design.md §5), in short:
   motion (``scale_axes``); ``head="isotropic"`` predicts them along the agent's
   heading at its last observed step, the ablation in design.md §5.4.
 
+Options added after the M2a diagnosis (``docs/m2a_audit.md``); the defaults reproduce
+the M2a model exactly:
+
+- ``mode_query="concat"`` builds each mode query from ``[LayerNorm(agent token);
+  mode embedding]`` with an MLP, as HiVT-Lite's decoder does, instead of adding the
+  mode embedding to the much larger agent token ("add").
+- ``agent_neighbors="all_agents"`` lets every agent token attend to all agent slots
+  (HiVT-Lite's interaction) plus its ``agent_map_knn`` nearest map elements, instead
+  of its ``knn`` nearest tokens of either kind ("knn"). Map tokens keep "knn".
+- ``decoder_knn`` at or above the token count (32 + M) makes the decoder attend to
+  every valid token.
+
 Outputs are expressed in the frame of agent 0 (the focal agent) at its last
 observed state, which is the dataset's focal frame, so the model is invariant to
 rigid transformations of the whole input scene.
@@ -71,6 +83,15 @@ def _gather(x: Tensor, index: Tensor) -> Tensor:
     flat = index.reshape(B, -1)
     out = x[torch.arange(B, device=x.device)[:, None], flat]
     return out.reshape(*index.shape, *x.shape[2:])
+
+
+def nearest(query_pos: Tensor, key_pos: Tensor, key_valid: Tensor, k: int):
+    """Indices ``[B, Q, k]`` of the ``k`` nearest valid keys to each query, and their mask."""
+    k = min(k, key_pos.shape[1])
+    distance = torch.cdist(query_pos.float(), key_pos.float())
+    distance = distance.masked_fill(~key_valid[:, None, :], math.inf)
+    neighbour_distance, index = distance.topk(k, dim=-1, largest=False)
+    return index, torch.isfinite(neighbour_distance)
 
 
 def knn_indices(anchors: Tensor, valid: Tensor, k: int, queries: Tensor | None = None):
@@ -205,13 +226,22 @@ class HiVTLiteMap(nn.Module):
         head: str = "oriented",
         dropout: float = 0.1,
         min_scale: float = 1e-3,
+        mode_query: str = "add",
+        agent_neighbors: str = "knn",
+        agent_map_knn: int = 32,
     ) -> None:
         super().__init__()
         if head not in ("oriented", "isotropic"):
             raise ValueError("head must be 'oriented' or 'isotropic'")
+        if mode_query not in ("add", "concat"):
+            raise ValueError("mode_query must be 'add' or 'concat'")
+        if agent_neighbors not in ("knn", "all_agents"):
+            raise ValueError("agent_neighbors must be 'knn' or 'all_agents'")
         self.config = {k: v for k, v in locals().items() if k not in ("self", "__class__")}
         self.num_modes, self.fut_steps, self.hist_steps = num_modes, fut_steps, hist_steps
         self.knn, self.decoder_knn, self.head, self.min_scale = knn, decoder_knn, head, min_scale
+        self.mode_query, self.agent_neighbors = mode_query, agent_neighbors
+        self.agent_map_knn = agent_map_knn
 
         # Agents: HiVT-Lite temporal encoder plus a type embedding.
         self.step_embed = _mlp(8, dim, dim)
@@ -242,6 +272,9 @@ class HiVTLiteMap(nn.Module):
         self.decoder_relation = FourierRelation(dim)
         self.mode_embed = nn.Parameter(torch.empty(num_modes, dim))
         nn.init.trunc_normal_(self.mode_embed, std=1.0)
+        if mode_query == "concat":  # created only when used, so old checkpoints still load
+            self.query_norm = nn.LayerNorm(dim)
+            self.query_init = _mlp(2 * dim, 2 * dim, dim)
         self.proposal_cross = nn.ModuleList(
             RelativeCrossAttention(dim, heads, dropout) for _ in range(proposal_layers)
         )
@@ -257,6 +290,20 @@ class HiVTLiteMap(nn.Module):
         self.refine_loc = _mlp(dim, dim, fut_steps * 2)
         self.refine_scale = _mlp(dim, dim, fut_steps * 2)
         self.pi_head = _mlp(dim, dim, 1)
+
+    @staticmethod
+    def _relation(embed, pos, cos, sin, index, queries=slice(None)) -> Tensor:
+        """Relation embedding of each query token to its gathered neighbours."""
+        return embed(
+            relative_pose(
+                pos[:, queries, None],
+                cos[:, queries, None],
+                sin[:, queries, None],
+                _gather(pos, index),
+                _gather(cos, index),
+                _gather(sin, index),
+            )
+        )
 
     # -- encoders ---------------------------------------------------------------------
 
@@ -345,20 +392,33 @@ class HiVTLiteMap(nn.Module):
         valid = torch.cat([present, lane_valid], dim=1)
         self.last_knn_candidates = tuple(pos.shape)
 
-        index, nb_mask = knn_indices(pos, valid, self.knn)  # [B, N, k]
-        rel = self.relation(
-            relative_pose(
-                pos[:, :, None],
-                cos[:, :, None],
-                sin[:, :, None],
-                _gather(pos, index),
-                _gather(cos, index),
-                _gather(sin, index),
+        N = pos.shape[1]
+        if self.agent_neighbors == "knn":
+            index, nb_mask = knn_indices(pos, valid, self.knn)  # [B, N, k]
+            rel = self._relation(self.relation, pos, cos, sin, index).to(x.dtype)
+            for layer in self.fusion:
+                x = layer(x, _gather(x, index), rel, nb_mask)
+        else:
+            # Agents: every agent slot (HiVT-Lite's interaction) plus the nearest map tokens.
+            map_index, map_mask = nearest(pos[:, :A], pos[:, A:], valid[:, A:], self.agent_map_knn)
+            agent_index = torch.cat(
+                [torch.arange(A, device=pos.device).expand(B, A, A), A + map_index], dim=-1
             )
-        )
-        rel = rel.to(x.dtype)
-        for layer in self.fusion:
-            x = layer(x, _gather(x, index), rel, nb_mask)
+            agent_mask = torch.cat([present[:, None, :].expand(B, A, A), map_mask], dim=-1)
+            # Map tokens: their nearest tokens of either kind, as in "knn".
+            lane_queries = torch.arange(A, N, device=pos.device).expand(B, N - A)
+            lane_index, lane_mask = knn_indices(pos, valid, self.knn, queries=lane_queries)
+            agent_rel = self._relation(self.relation, pos, cos, sin, agent_index, slice(0, A)).to(
+                x.dtype
+            )
+            lane_rel = self._relation(self.relation, pos, cos, sin, lane_index, slice(A, N)).to(
+                x.dtype
+            )
+            for layer in self.fusion:
+                # Both halves read the same pre-layer tokens, like the single "knn" call.
+                agents_out = layer(x[:, :A], _gather(x, agent_index), agent_rel, agent_mask)
+                lanes_out = layer(x[:, A:], _gather(x, lane_index), lane_rel, lane_mask)
+                x = torch.cat([agents_out, lanes_out], dim=1)
 
         # Decoder for the predicted agents.
         slots = pred_agent_index.long().clamp(0, A - 1)  # [B, P]
@@ -377,7 +437,14 @@ class HiVTLiteMap(nn.Module):
         ).to(x.dtype)
         context = _gather(x, d_index)  # [B, P, k, D]
         K, T = self.num_modes, self.fut_steps
-        query = _gather(x, slots)[:, :, None] + self.mode_embed.to(x.dtype)  # [B, P, K, D]
+        agent_query = _gather(x, slots)  # [B, P, D]
+        modes = self.mode_embed.to(x.dtype)
+        if self.mode_query == "add":
+            query = agent_query[:, :, None] + modes  # [B, P, K, D]
+        else:
+            P0 = agent_query.shape[1]
+            normed = self.query_norm(agent_query)[:, :, None].expand(B, P0, K, -1)
+            query = self.query_init(torch.cat([normed, modes.expand(B, P0, K, -1)], dim=-1))
         for cross, self_attn in zip(self.proposal_cross, self.proposal_self, strict=True):
             query = self_attn(cross(query, context, d_rel, d_mask))
         P = slots.shape[1]

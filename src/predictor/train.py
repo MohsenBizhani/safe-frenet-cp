@@ -127,6 +127,26 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--other-agent-weight", type=float, default=0.5, help="hivt_lite_map loss weight"
     )
     parser.add_argument(
+        "--mode-query",
+        choices=("add", "concat"),
+        default="add",
+        help="hivt_lite_map: add the mode embedding to the agent token, or concatenate them",
+    )
+    parser.add_argument(
+        "--agent-neighbors",
+        choices=("knn", "all_agents"),
+        default="knn",
+        help="hivt_lite_map fusion: agents attend to their nearest tokens, or to every "
+        "agent plus their --agent-map-knn nearest map elements",
+    )
+    parser.add_argument("--agent-map-knn", type=int, default=32)
+    parser.add_argument(
+        "--decoder-knn",
+        type=int,
+        default=48,
+        help="hivt_lite_map decoder tokens per agent; >= 32 + M means every valid token",
+    )
+    parser.add_argument(
         "--grad-accum", type=int, default=1, help="micro-batches per optimizer step"
     )
     parser.add_argument(
@@ -203,6 +223,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "timing_every",
         "max_steps_this_run",
         "grad_accum",
+        "agent_map_knn",
+        "decoder_knn",
     ):
         value = getattr(args, name)
         if value is not None and value < 1:
@@ -424,7 +446,14 @@ TARGET_FIELDS = ("focal_fut", "focal_fut_mask", "agent_fut", "agent_fut_mask")
 def build_model(args: argparse.Namespace) -> tuple[nn.Module, nn.Module]:
     if args.model == "hivt_lite":
         return HiVTLite(), HiVTLiteLoss()
-    return HiVTLiteMap(head=args.head), HiVTLiteMapLoss(other_weight=args.other_agent_weight)
+    model = HiVTLiteMap(
+        head=args.head,
+        mode_query=args.mode_query,
+        agent_neighbors=args.agent_neighbors,
+        agent_map_knn=args.agent_map_knn,
+        decoder_knn=args.decoder_knn,
+    )
+    return model, HiVTLiteMapLoss(other_weight=args.other_agent_weight)
 
 
 def model_fields(args: argparse.Namespace) -> tuple[str, ...]:
