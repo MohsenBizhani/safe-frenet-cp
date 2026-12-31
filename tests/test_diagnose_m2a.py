@@ -196,6 +196,8 @@ def test_end_to_end_map_model(cache, tmp_path, capsys):
     assert "train_fit" in d10["training_signal"]["source"]
     d9 = report["D9_gradient_health"]
     assert sum(d9["regression_gradient_norm_share_stationary_moving"]) == pytest.approx(1.0)
+    assert sum(d9["loss_weight_share_stationary_moving"]) == pytest.approx(1.0)
+    assert len(d9["mean_step_nll_stationary_moving"]) == 2
     assert "min_fde_mode_is_dead_fraction" in report["D6_scales_modes"]["val"]
     assert isinstance(report["flags"], list)
     out = capsys.readouterr().out
@@ -255,7 +257,8 @@ def test_regression_terms_reproduce_the_training_loss(batch, map_model):
         )["reg_loss"]
     else:
         expected = HiVTLiteLoss()(pred, batch["focal_fut"], batch["focal_fut_mask"])["reg_loss"]
-    terms, norm = diag.regression_terms(pred, batch, map_model, 0.5)
+    terms, norm, weight = diag.regression_terms(pred, batch, map_model, 0.5)
+    assert float(weight.sum()) == pytest.approx(float(norm))
     torch.testing.assert_close(terms.sum() / norm, expected, rtol=1e-5, atol=1e-5)
     groups = [terms[..., a:b].sum() / norm for a, b in diag.HORIZON_GROUPS]
     torch.testing.assert_close(sum(groups), expected, rtol=1e-5, atol=1e-5)

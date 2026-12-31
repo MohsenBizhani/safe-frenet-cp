@@ -593,8 +593,9 @@ def step_nll(loc, scale, axes, target) -> torch.Tensor:
 
 
 def regression_terms(pred: dict, batch: dict, map_model: bool, other_weight: float):
-    """Per-step weighted regression terms ``[B, P, T]`` and a normaliser such that
-    ``terms.sum() / norm`` equals the criterion's ``reg_loss`` (tested)."""
+    """Per-step weighted regression terms ``[B, P, T]``, a normaliser such that
+    ``terms.sum() / norm`` equals the criterion's ``reg_loss`` (tested), and the loss
+    weight of each agent ``[B, P]``."""
     if map_model:
         agents = pred["agents"]
         mask = batch["agent_fut_mask"].bool() & agents["valid"][..., None]
@@ -624,7 +625,7 @@ def regression_terms(pred: dict, batch: dict, map_model: bool, other_weight: flo
         weight[:, 0] = 1.0
         weight = weight * has
         terms = nll * mask * (weight / mask.sum(-1).clamp(min=1))[..., None]
-        return terms, weight.sum().clamp(min=1e-6)
+        return terms, weight.sum().clamp(min=1e-6), weight
     # HiVTLiteLoss (winner="ade"): Laplace NLL of the ADE winner in focal x/y axes.
     loc, scale = pred["loc"].float(), pred["scale"].float()
     mask = batch["focal_fut_mask"].bool()
@@ -638,7 +639,7 @@ def regression_terms(pred: dict, batch: dict, map_model: bool, other_weight: flo
     nll = (torch.log(2 * b) + e / b).sum(-1)
     has = count > 0
     terms = nll * mask * (has / count.clamp(min=1))[:, None]
-    return terms[:, None], has.sum().clamp(min=1)
+    return terms[:, None], has.sum().clamp(min=1), has.float()[:, None]
 
 
 def gradient_health(model, dataset, rows, criterion, map_model, device, batch_size, batches):
@@ -646,7 +647,9 @@ def gradient_health(model, dataset, rows, criterion, map_model, device, batch_si
     params = [p for p in model.parameters() if p.requires_grad]
     other = getattr(criterion, "other_weight", 0.5)
     micro, effective, shares, cls_over_reg, loss_shares = [], [], [], [], []
-    motion_shares, motion_loss_shares = [], []
+    motion_shares = []
+    # Totals over all batches: summed weighted NLL and summed loss weight per motion group.
+    motion_nll, motion_weight = np.zeros(2), np.zeros(2)
     previous = None
     sampler = ResumableBatchSampler(list(map(int, rows)), batch_size, shuffle=False)
     for count, indices in enumerate(sampler):
@@ -663,7 +666,7 @@ def gradient_health(model, dataset, rows, criterion, map_model, device, batch_si
                 if map_model
                 else criterion(pred, batch["focal_fut"], batch["focal_fut_mask"])
             )
-            terms, norm = regression_terms(pred, batch, map_model, other)
+            terms, norm, agent_weight = regression_terms(pred, batch, map_model, other)
             groups = [terms[..., a:b].sum() / norm for a, b in HORIZON_GROUPS]
             category, cat_valid = predicted_agent_motion(batch)
             P_terms = terms.shape[1]
@@ -693,8 +696,10 @@ def gradient_health(model, dataset, rows, criterion, map_model, device, batch_si
         shares.append([n / max(sum(group_norms), 1e-12) for n in group_norms])
         motion_norms = norms[5:7]
         motion_shares.append([n / max(sum(motion_norms), 1e-12) for n in motion_norms])
-        motion_loss = [float(v.detach()) for v in motion]
-        motion_loss_shares.append([v / max(sum(motion_loss), 1e-12) for v in motion_loss])
+        for i, group in enumerate((still, moving)):
+            # The NLL can be negative (small scales), so report means, not shares of a sum.
+            motion_nll[i] += float((terms.detach() * group[..., None]).sum())
+            motion_weight[i] += float((agent_weight * group).sum())
         cls_over_reg.append(norms[1] / max(sum(group_norms), 1e-12))
         values = [float(g.detach()) for g in groups]
         loss_shares.append(values)
@@ -717,8 +722,13 @@ def gradient_health(model, dataset, rows, criterion, map_model, device, batch_si
         "regression_gradient_norm_share_stationary_moving": [
             float(v) for v in np.array(motion_shares).mean(0)
         ],
-        "regression_loss_share_stationary_moving": [
-            float(v) for v in np.array(motion_loss_shares).mean(0)
+        "loss_weight_share_stationary_moving": [
+            float(v) for v in motion_weight / max(motion_weight.sum(), 1e-12)
+        ],
+        # Loss-weighted mean of the per-step Laplace NLL (proposal + refined for the map
+        # model), in nats; negative means confident (small-scale) and accurate predictions.
+        "mean_step_nll_stationary_moving": [
+            float(n / w) if w > 0 else None for n, w in zip(motion_nll, motion_weight, strict=True)
         ],
     }
 
@@ -1344,10 +1354,12 @@ def console_summary(report: dict) -> str:
             f"0-2s/2-4s/4-6s {_f(g[0], pct=True)}/{_f(g[1], pct=True)}/{_f(g[2], pct=True)}"
         )
         sm = d9.get("regression_gradient_norm_share_stationary_moving") or [None, None]
-        ls = d9.get("regression_loss_share_stationary_moving") or [None, None]
+        ws = d9.get("loss_weight_share_stationary_moving") or [None, None]
+        nll = d9.get("mean_step_nll_stationary_moving") or [None, None]
         lines.append(
             f"D9 by motion   stationary/moving agents: regression gradient {_f(sm[0], pct=True)}/"
-            f"{_f(sm[1], pct=True)} | regression loss {_f(ls[0], pct=True)}/{_f(ls[1], pct=True)}"
+            f"{_f(sm[1], pct=True)} | loss weight {_f(ws[0], pct=True)}/{_f(ws[1], pct=True)}"
+            f" | mean NLL per step {_f(nll[0], 2)}/{_f(nll[1], 2)}"
         )
     lines.append("Flags (heuristic):")
     lines += [f"  - {flag}" for flag in report["flags"]] or ["  - none"]
