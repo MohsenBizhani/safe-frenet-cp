@@ -255,6 +255,13 @@ def test_gradient_health_reports_norms(cache):
 
     torch.manual_seed(0)
     model = HiVTLiteMap().eval()
+    # cuDNN refuses RNN backward in eval mode, and the forward pass picks the kernel:
+    # the GRU must run with cuDNN disabled, and the global flag must be restored after.
+    cudnn_during_gru = []
+    model.refine_gru.register_forward_pre_hook(
+        lambda module, inputs: cudnn_during_gru.append(torch.backends.cudnn.enabled)
+    )
+    enabled_before = torch.backends.cudnn.enabled
     dataset = CachedSceneDataset(cache / "cache", "train_fit", fields=diag.FIELDS)
     health = diag.gradient_health(
         model,
@@ -271,3 +278,6 @@ def test_gradient_health_reports_norms(cache):
     assert health["grad_norm_effective_batch_of_2"] is not None
     assert sum(health["regression_gradient_norm_share_0_2s_2_4s_4_6s"]) == pytest.approx(1.0)
     assert all(p.grad is None for p in model.parameters())
+    assert cudnn_during_gru == [False] * 4
+    assert torch.backends.cudnn.enabled == enabled_before
+    assert not model.training

@@ -572,7 +572,7 @@ def regression_terms(pred: dict, batch: dict, map_model: bool, other_weight: flo
 
 
 def gradient_health(model, dataset, rows, criterion, map_model, device, batch_size, batches):
-    """D9: gradient norms on training rows in eval mode (no dropout), float32."""
+    """D9: gradient norms on training rows in eval mode (no dropout), float32, without cuDNN."""
     params = [p for p in model.parameters() if p.requires_grad]
     other = getattr(criterion, "other_weight", 0.5)
     micro, effective, shares, cls_over_reg, loss_shares = [], [], [], [], []
@@ -582,29 +582,33 @@ def gradient_health(model, dataset, rows, criterion, map_model, device, batch_si
         if count >= batches:
             break
         batch = {k: v.to(device) for k, v in dataset.__getitems__(indices).items()}
-        pred = forward_batch(model, batch)
-        losses = (
-            criterion(pred, batch["agent_fut"], batch["agent_fut_mask"])
-            if map_model
-            else criterion(pred, batch["focal_fut"], batch["focal_fut_mask"])
-        )
-        terms, norm = regression_terms(pred, batch, map_model, other)
-        groups = [terms[..., a:b].sum() / norm for a, b in HORIZON_GROUPS]
-        scalars = [losses["loss"], losses["cls_loss"], *groups]
-        norms, full = [], None
-        for i, scalar in enumerate(scalars):
-            grads = torch.autograd.grad(
-                scalar, params, retain_graph=i < len(scalars) - 1, allow_unused=True
+        # cuDNN RNNs (the refinement GRU) refuse backward in eval mode; the native kernels do
+        # not, and eval mode keeps dropout off. The forward pass picks the kernel, so the
+        # flag must cover it as well as the backward.
+        with torch.backends.cudnn.flags(enabled=False):
+            pred = forward_batch(model, batch)
+            losses = (
+                criterion(pred, batch["agent_fut"], batch["agent_fut_mask"])
+                if map_model
+                else criterion(pred, batch["focal_fut"], batch["focal_fut_mask"])
             )
-            flat = torch.cat(
-                [
-                    (g if g is not None else torch.zeros_like(p)).flatten()
-                    for g, p in zip(grads, params, strict=True)
-                ]
-            )
-            norms.append(float(torch.linalg.vector_norm(flat)))
-            if i == 0:
-                full = flat
+            terms, norm = regression_terms(pred, batch, map_model, other)
+            groups = [terms[..., a:b].sum() / norm for a, b in HORIZON_GROUPS]
+            scalars = [losses["loss"], losses["cls_loss"], *groups]
+            norms, full = [], None
+            for i, scalar in enumerate(scalars):
+                grads = torch.autograd.grad(
+                    scalar, params, retain_graph=i < len(scalars) - 1, allow_unused=True
+                )
+                flat = torch.cat(
+                    [
+                        (g if g is not None else torch.zeros_like(p)).flatten()
+                        for g, p in zip(grads, params, strict=True)
+                    ]
+                )
+                norms.append(float(torch.linalg.vector_norm(flat)))
+                if i == 0:
+                    full = flat
         micro.append(norms[0])
         if previous is not None and count % 2 == 1:  # pairs = effective batch of 2 micro-batches
             effective.append(float(torch.linalg.vector_norm(0.5 * (previous + full))))
