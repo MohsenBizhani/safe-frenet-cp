@@ -175,8 +175,11 @@ def polyline_distance(points: torch.Tensor, query: torch.Tensor, valid: torch.Te
     return best.masked_fill(~valid, math.inf), index
 
 
-def view_geometry(batch: dict, decoder_k: int) -> dict:
-    """Per-scenario D4 quantities for the focal agent's decoder query (token 0)."""
+def view_geometry(batch: dict, decoder_k: int, fusion_k: int | None = 32) -> dict:
+    """Per-scenario D4 quantities for the focal agent's decoder query (token 0).
+
+    ``fusion_k=None`` means the focal agent attends to every agent in fusion
+    (``agent_neighbors="all_agents"``)."""
     pos, valid, A = token_anchors(batch)
     B, N, _ = pos.shape
     device = pos.device
@@ -220,7 +223,10 @@ def view_geometry(batch: dict, decoder_k: int) -> dict:
         return torch.where(has_lane, value.float(), nan)
 
     in_view = (rank < decoder_k) & valid
+    in_fusion = valid if fusion_k is None else (rank < fusion_k) & valid
     return {
+        "fusion_agent_tokens": in_fusion[:, :A].sum(-1).float(),
+        "present_agents": valid[:, :A].sum(-1).float(),
         "view_radius": radius(decoder_k),
         "view_radius_32": radius(32),
         "view_map_tokens": in_view[:, A:].sum(-1).float(),
@@ -313,7 +319,7 @@ def analyze_batch(batch: dict, pred: dict | None, ctx: dict) -> tuple[dict, dict
     out["endpoint_dist"] = torch.linalg.vector_norm(fut[rows, last.clamp(min=0)], dim=-1)
 
     if ctx["geometry"]:
-        out.update(view_geometry(batch, ctx["decoder_k"]))
+        out.update(view_geometry(batch, ctx["decoder_k"], ctx.get("fusion_k", 32)))
     if ctx["kinematic"]:
         km = trajectory_metrics(kinematic_predictions(batch), fut, mask)
         out["kin_cv_fde"] = km["dist"][:, 0].gather(1, km["last"][:, None]).squeeze(1)
@@ -369,6 +375,9 @@ def analyze_batch(batch: dict, pred: dict | None, ctx: dict) -> tuple[dict, dict
     out["nll_refined"] = HiVTLiteMapLoss.laplace_nll(
         _pick(loc, k_train), _pick(scale, k_train), _pick(axes, k_train), m["target"], mask
     )
+    capture = ctx.get("capture")
+    if capture is not None and "query" in capture:
+        _query_separation(capture.pop("query"), ctx["model"], out)
     _scale_health(loc, scale, axes, k_train, m, mask, out)
     _mode_health(loc, probs, m, out)
     _loss_sums(batch, pred, ctx, sums)
@@ -396,6 +405,21 @@ def _scale_health(loc, scale, axes, k_train, m, mask, out) -> None:
     thirds = (torch.arange(T, device=mask.device) * 3) // T
     share = torch.einsum("bt,ts->bs", inverse, torch.nn.functional.one_hot(thirds, 3).float())
     out["inv_share"] = share / share.sum(-1, keepdim=True).clamp(min=1e-12)
+
+
+def _query_separation(query: torch.Tensor, model, out) -> None:
+    """Mean pairwise cosine of the focal agent's 6 decoder queries as the first decoder
+    attention sees them (after its query LayerNorm). Near 1 means the modes start alike."""
+    layer = model.proposal_cross[0]
+    q = layer.norm_q(query[:, 0].float())  # [B, K, D]
+    unit = torch.nn.functional.normalize(q, dim=-1)
+    sim = unit @ unit.transpose(1, 2)
+    K = sim.shape[-1]
+    off = ~torch.eye(K, dtype=torch.bool, device=sim.device)
+    out["mode_query_cos"] = sim[:, off].mean(-1)
+    if getattr(model, "mode_query", "add") == "add":
+        agent = query[:, 0, 0].float() - model.mode_embed.float()[0]
+        out["agent_query_norm"] = torch.linalg.vector_norm(agent, dim=-1)
 
 
 def _mode_health(loc, probs, m, out) -> None:
@@ -733,6 +757,8 @@ def d4_summary(r: dict, decoder_k: int) -> dict:
         "agent_tokens_in_view": _dist(r["view_agent_tokens"]),
         "farthest_map_token_in_view_m": _dist(r["view_farthest_map"]),
         "endpoint_beyond_view_radius": _mean(r["endpoint_dist"] > r["view_radius"]),
+        "fusion_agent_tokens_of_focal": _dist(r["fusion_agent_tokens"]),
+        "present_agents": _dist(r["present_agents"]),
         "endpoint_distance_m": _dist(r["endpoint_dist"]),
         "endpoint_lane_in_view": {
             str(k): _mean(end_rank[has_lane] < k) for k in sorted(set(VIEW_KS) | {decoder_k})
@@ -749,6 +775,7 @@ def d4_summary(r: dict, decoder_k: int) -> dict:
         },
     }
     if "min_fde" in r:
+        num_modes = r["scale_all_h"].shape[1]
         in_view = has_lane & (end_rank < decoder_k)
         bins = {}
         for lo, hi in itertools.pairwise(ENDPOINT_BINS):
@@ -766,6 +793,11 @@ def d4_summary(r: dict, decoder_k: int) -> dict:
                 "endpoint_lane_in_view": _mean(in_view[member & has_lane]),
                 "minFDE6_lane_in_view": _mean(r["min_fde"][member & in_view]),
                 "minFDE6_lane_not_in_view": _mean(r["min_fde"][member & has_lane & ~in_view]),
+                "collapsed_fraction": _mean(r["spread_max"][member] < COLLAPSE_M),
+                "dead_mode_fraction": _mean(r["dead_modes"][member] / num_modes),
+                "mode_query_cosine": _mean(r["mode_query_cos"][member])
+                if "mode_query_cos" in r
+                else None,
             }
         out["by_endpoint_distance"] = bins
     return out
@@ -830,6 +862,8 @@ def d6_summary(r: dict) -> dict:
         "argmax_mode_usage": [float(v) for v in usage],
         "min_fde_mode_usage": [float(v) for v in winners],
         "top1_mode_accuracy": _mean(r["top1"][keep]),
+        "mode_query_cosine": _dist(r["mode_query_cos"][keep]) if "mode_query_cos" in r else None,
+        "agent_query_norm": _dist(r["agent_query_norm"][keep]) if "agent_query_norm" in r else None,
         "mean_probability_of_min_fde_mode": _mean(r["p_win"][keep]),
         "endpoint_spread_mean_m": _dist(r["spread_mean"][keep]),
         "collapsed_fraction": _mean(r["spread_max"][keep] < COLLAPSE_M),
@@ -932,6 +966,13 @@ def interpret(report: dict) -> list[str]:
     if d2.get("permuted_map") is not None and d2["permuted_map"] < 0.10:
         flags.append(
             f"D2: a wrong scenario's map raises minFDE6 by only {100 * d2['permuted_map']:.1f}%."
+        )
+    d6v = report.get("D6_scales_modes", {}).get("val", {})
+    qcos = (d6v.get("mode_query_cosine") or {}).get("p50")
+    if qcos is not None and qcos > 0.9:
+        flags.append(
+            f"D6: the focal agent's 6 decoder queries are nearly identical (median cosine "
+            f"{qcos:.2f}); modes must diverge from almost the same start."
         )
     tokens = report.get("D2_token_composition", {})
     ratio = (tokens.get("map_categorical_over_geometry") or {}).get("p50")
@@ -1052,6 +1093,17 @@ def console_summary(report: dict) -> str:
     d4 = report.get("D4_decoder_view")
     if d4:
         k = str(d4["decoder_k"])
+        fusion = d4.get("fusion_agent_tokens_of_focal") or {}
+        present = d4.get("present_agents") or {}
+        lines.append(
+            f"D4 fusion      focal attends to {_f(fusion.get('p50'), 0)} agents (p50) of "
+            f"{_f(present.get('p50'), 0)} present"
+            + (
+                f" | |mode_embed| {report['mode_embed_norm']:.1f}"
+                if report.get("mode_embed_norm")
+                else ""
+            )
+        )
         lines.append(
             f"D4 view k={k}   radius p50 {_f(d4['view_radius_m']['p50'], 1)} m | map tokens p50 "
             f"{_f(d4['map_tokens_in_view']['p50'], 0)} | endpoint lane in view "
@@ -1065,7 +1117,13 @@ def console_summary(report: dict) -> str:
                 f"   endpoint {name:8s} n={b['n']:6d} minFDE6 {_f(b['minFDE6'])} MR6 "
                 f"{_f(b['MR6'])} lane in view {_f(b['endpoint_lane_in_view'], pct=True)} "
                 f"(minFDE6 in/out {_f(b['minFDE6_lane_in_view'])}/"
-                f"{_f(b['minFDE6_lane_not_in_view'])})"
+                f"{_f(b['minFDE6_lane_not_in_view'])}) collapsed "
+                f"{_f(b['collapsed_fraction'], pct=True)} dead {_f(b['dead_mode_fraction'], pct=True)}"
+                + (
+                    f" query cos {_f(b['mode_query_cosine'], 2)}"
+                    if b.get("mode_query_cosine") is not None
+                    else ""
+                )
             )
     d5 = report.get("D5_proposal_vs_refined")
     if d5:
@@ -1090,6 +1148,11 @@ def console_summary(report: dict) -> str:
             f"{_f(s['scales_all_modes']['1s']['fraction_below_0.05m'], pct=True)} | dead modes "
             f"{_f(s['dead_mode_fraction'], pct=True)} | collapsed {_f(s['collapsed_fraction'], pct=True)}"
             f" | top-1 {_f(s['top1_mode_accuracy'], pct=True)}"
+            + (
+                f" | mode-query cos p50 {_f(s['mode_query_cosine']['p50'], 2)}"
+                if s.get("mode_query_cosine")
+                else ""
+            )
         )
     d7 = report.get("D7_breakdown")
     if d7:
@@ -1218,6 +1281,16 @@ def run(args: argparse.Namespace) -> dict:
     if args.max_val_scenarios is not None:
         val_rows = val_rows[: args.max_val_scenarios]
     base = {"map_model": map_model, "decoder_k": decoder_k, "criterion": criterion}
+    if map_model:
+        capture: dict = {}
+
+        def keep_query(module, inputs):
+            capture["query"] = inputs[0].detach()
+
+        model.proposal_cross[0].register_forward_pre_hook(keep_query)
+        all_agents = getattr(model, "agent_neighbors", "knn") == "all_agents"
+        base.update(capture=capture, model=model, fusion_k=None if all_agents else model.knn)
+        report["mode_embed_norm"] = float(model.mode_embed.detach().norm(dim=-1).mean())
 
     def timed(name, *pass_args, **ctx):
         result = run_pass(*pass_args, device, args, {**base, **ctx})
