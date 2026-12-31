@@ -188,9 +188,19 @@ def test_end_to_end_map_model(cache, tmp_path, capsys):
     assert sum(usage) == pytest.approx(1.0) and len(usage) == 6
     assert report["D0_precision"]["minFDE6_logged"] == 9.0
     assert report["D7_breakdown"]["non_focal_predicted_agents"]["n"] == len(VAL_IDS)
+    tokens = report["D2_token_composition"]
+    assert tokens["map_geometry_norm"]["p50"] > 0 and tokens["agent_type_norm"]["p50"] > 0
+    d10 = report["D10_motion_prior"]
+    assert sum(e["n"] for e in d10["focal_by_motion"].values()) == len(VAL_IDS)
+    assert d10["training_signal"]["run_other_agent_weight"] == 0.5
+    assert "train_fit" in d10["training_signal"]["source"]
+    d9 = report["D9_gradient_health"]
+    assert sum(d9["regression_gradient_norm_share_stationary_moving"]) == pytest.approx(1.0)
+    assert "min_fde_mode_is_dead_fraction" in report["D6_scales_modes"]["val"]
     assert isinstance(report["flags"], list)
     out = capsys.readouterr().out
     assert "D5 refinement" in out and "Flags (heuristic)" in out
+    assert "D10 focal" in out and "D9 by motion" in out
 
 
 def test_end_to_end_hivt_lite(cache, tmp_path):
@@ -220,7 +230,8 @@ def test_model_free_and_val_final_refusal(cache, tmp_path):
     )
     report = json.loads(out.read_text(encoding="utf-8"))
     assert report["checkpoint"] is None
-    assert set(report) >= {"D4_decoder_view", "D8_kinematic", "flags"}
+    assert set(report) >= {"D4_decoder_view", "D8_kinematic", "D10_motion_prior", "flags"}
+    assert report["D10_motion_prior"]["training_signal"]["run_other_agent_weight"] is None
     assert "D1_train_vs_val" not in report
     with pytest.raises(SystemExit):
         diag.parse_args(["--val-split=val_final"])
@@ -281,3 +292,32 @@ def test_gradient_health_reports_norms(cache):
     assert cudnn_during_gru == [False] * 4
     assert torch.backends.cudnn.enabled == enabled_before
     assert not model.training
+
+
+def test_motion_category_rules():
+    speed = torch.tensor([0.1, 0.1, 1.0, 10.0, 10.0])
+    displacement = torch.tensor([1.0, 3.0, 5.0, 20.0, 50.0])
+    horizon = torch.full((5,), 6.0)
+    category = diag.motion_category(speed, displacement, horizon)
+    names = [diag.MOTION_CATEGORIES[i] for i in category.tolist()]
+    # 10 m/s over 6 s is 60 m at constant speed: 20 m is slowing (< 30 m), 50 m is moving.
+    assert names == ["still_stays", "still_starts", "creeping", "slowing", "moving"]
+
+
+def test_predicted_agent_motion_and_composition(batch):
+    category, valid = diag.predicted_agent_motion(batch)
+    assert category.shape == valid.shape == batch["pred_agent_index"].shape
+    # Synthetic scenes: the focal vehicle and the scored bus both move for the whole horizon.
+    assert valid[:, :2].all() and not valid[:, 2:].any()
+    assert (category[valid] == diag.MOTION_CATEGORIES.index("moving")).all()
+    sums = {f"focal_motion_{i}": float(i == 1) * 4 + float(i == 0) for i in range(5)}
+    sums.update({f"other_motion_{i}": float(i == 0) * 18 + float(i == 1) * 2 for i in range(5)})
+    composition = diag.motion_composition({"_sums": sums}, run_weight=0.5)
+    assert composition["focal_start_rate_when_stationary"] == pytest.approx(0.8)
+    assert composition["non_focal_start_rate_when_stationary"] == pytest.approx(0.1)
+    weighted = composition["by_other_agent_weight"]
+    assert weighted["0.5"]["start_rate_when_stationary"] == pytest.approx((4 + 1) / (5 + 10))
+    assert weighted["0"]["start_rate_when_stationary"] == pytest.approx(0.8)
+    assert sum(weighted["0.5"]["loss_weight_share"].values()) == pytest.approx(1.0)
+    # Motion counts must not leak into the loss summary.
+    assert diag.loss_summary({"_sums": {**sums, "loss": 2.0, "weight": 1.0}}) == {"loss": 2.0}

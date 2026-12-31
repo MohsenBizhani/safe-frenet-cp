@@ -22,6 +22,9 @@ model trained on. Sections:
   Laplace location gradient (1/b) per horizon, mode usage, dead and collapsed modes.
 - D7 breakdown by focal type and speed, and non-focal predicted agents.
 - D8 kinematic reference: constant velocity (K = 1) and a 6-mode kinematic set.
+- D10 motion prior: focal agents by what they do in the next 6 s (stationary and stays,
+  stationary and starts, creeping, slowing, moving), with metrics per category, and how
+  the training loss weights the same categories over all predicted agents.
 - D9 gradient health (needs backward passes, still no optimizer step): pre-clip gradient
   norm per micro-batch and per effective batch vs the trainer's clip threshold, and how
   the regression gradient splits over 0-2 s, 2-4 s and 4-6 s.
@@ -85,6 +88,9 @@ KINEMATIC_MODES = (
     (1.0, -0.25, True),
 )
 HORIZON_GROUPS = ((0, 20), (20, 40), (40, 60))  # steps of 0-2 s, 2-4 s, 4-6 s
+MOTION_CATEGORIES = ("still_stays", "still_starts", "creeping", "slowing", "moving")
+STILL_MPS, CREEP_MPS, START_M = 0.5, 2.0, 2.0
+PRIOR_WEIGHTS = (0.0, 0.5)
 FIELDS = (
     "agent_hist",
     "agent_hist_mask",
@@ -241,6 +247,40 @@ def view_geometry(batch: dict, decoder_k: int, fusion_k: int | None = 32) -> dic
     }
 
 
+def motion_category(speed: torch.Tensor, displacement: torch.Tensor, horizon_s: torch.Tensor):
+    """Index into ``MOTION_CATEGORIES`` from the speed at t = 49 and the future displacement.
+
+    Stationary (< 0.5 m/s): stays, or starts (moves > 2 m). Creeping: 0.5-2 m/s.
+    Otherwise slowing (covers less than half the constant-speed distance) or moving.
+    """
+    moving = torch.where(displacement < 0.5 * speed * horizon_s, 3, 4)
+    slow = torch.where(speed < CREEP_MPS, 2, moving)
+    still = torch.where(displacement > START_M, 1, 0)
+    return torch.where(speed < STILL_MPS, still, slow)
+
+
+def predicted_agent_motion(batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
+    """Motion category of every predicted agent with a future and a state at t = 49.
+
+    Returns ``(category [B, P], valid [B, P])``; slot 0 is the focal agent.
+    """
+    hist = batch["agent_hist"].float()
+    slots = batch["pred_agent_index"].long().clamp(min=0)
+    B, P = slots.shape
+    rows = torch.arange(B, device=hist.device)[:, None]
+    now = hist[rows, slots, -1]  # [B, P, 6]
+    observed = batch["agent_hist_mask"].bool()[rows, slots, -1]
+    mask = batch["agent_fut_mask"].bool()
+    last = torch.where(mask, torch.arange(mask.shape[-1], device=mask.device), -1).amax(-1)
+    index = last.clamp(min=0)[..., None, None].expand(B, P, 1, 2)
+    end = batch["agent_fut"].float().gather(2, index).squeeze(2)
+    displacement = torch.linalg.vector_norm(end - now[..., :2], dim=-1)
+    speed = torch.linalg.vector_norm(now[..., 2:4], dim=-1)
+    valid = batch["pred_agent_valid"].bool() & mask.any(-1) & observed
+    category = motion_category(speed, displacement, (last + 1).float() * 0.1)
+    return category, valid
+
+
 def kinematic_predictions(batch: dict, steps: int = 60, dt: float = 0.1) -> torch.Tensor:
     """[B, 6, T, 2] kinematic modes for the focal agent (focal frame)."""
     hist = batch["agent_hist"][:, 0].float()
@@ -318,6 +358,12 @@ def analyze_batch(batch: dict, pred: dict | None, ctx: dict) -> tuple[dict, dict
     last = torch.where(mask, torch.arange(mask.shape[-1], device=mask.device), -1).amax(-1)
     out["endpoint_dist"] = torch.linalg.vector_norm(fut[rows, last.clamp(min=0)], dim=-1)
 
+    category, cat_valid = predicted_agent_motion(batch)
+    out["focal_motion"] = torch.where(cat_valid[:, 0], category[:, 0], -1)
+    for index in range(len(MOTION_CATEGORIES)):
+        hit = (category == index) & cat_valid
+        sums[f"focal_motion_{index}"] += float(hit[:, 0].sum())
+        sums[f"other_motion_{index}"] += float(hit[:, 1:].sum())
     if ctx["geometry"]:
         out.update(view_geometry(batch, ctx["decoder_k"], ctx.get("fusion_k", 32)))
     if ctx["kinematic"]:
@@ -600,6 +646,7 @@ def gradient_health(model, dataset, rows, criterion, map_model, device, batch_si
     params = [p for p in model.parameters() if p.requires_grad]
     other = getattr(criterion, "other_weight", 0.5)
     micro, effective, shares, cls_over_reg, loss_shares = [], [], [], [], []
+    motion_shares, motion_loss_shares = [], []
     previous = None
     sampler = ResumableBatchSampler(list(map(int, rows)), batch_size, shuffle=False)
     for count, indices in enumerate(sampler):
@@ -618,7 +665,12 @@ def gradient_health(model, dataset, rows, criterion, map_model, device, batch_si
             )
             terms, norm = regression_terms(pred, batch, map_model, other)
             groups = [terms[..., a:b].sum() / norm for a, b in HORIZON_GROUPS]
-            scalars = [losses["loss"], losses["cls_loss"], *groups]
+            category, cat_valid = predicted_agent_motion(batch)
+            P_terms = terms.shape[1]
+            still = (category[:, :P_terms] <= 1) & cat_valid[:, :P_terms]
+            moving = (category[:, :P_terms] >= 2) & cat_valid[:, :P_terms]
+            motion = [(terms * m[..., None]).sum() / norm for m in (still, moving)]
+            scalars = [losses["loss"], losses["cls_loss"], *groups, *motion]
             norms, full = [], None
             for i, scalar in enumerate(scalars):
                 grads = torch.autograd.grad(
@@ -637,8 +689,12 @@ def gradient_health(model, dataset, rows, criterion, map_model, device, batch_si
         if previous is not None and count % 2 == 1:  # pairs = effective batch of 2 micro-batches
             effective.append(float(torch.linalg.vector_norm(0.5 * (previous + full))))
         previous = full
-        group_norms = norms[2:]
+        group_norms = norms[2:5]
         shares.append([n / max(sum(group_norms), 1e-12) for n in group_norms])
+        motion_norms = norms[5:7]
+        motion_shares.append([n / max(sum(motion_norms), 1e-12) for n in motion_norms])
+        motion_loss = [float(v.detach()) for v in motion]
+        motion_loss_shares.append([v / max(sum(motion_loss), 1e-12) for v in motion_loss])
         cls_over_reg.append(norms[1] / max(sum(group_norms), 1e-12))
         values = [float(g.detach()) for g in groups]
         loss_shares.append(values)
@@ -657,6 +713,13 @@ def gradient_health(model, dataset, rows, criterion, map_model, device, batch_si
         "regression_gradient_norm_share_0_2s_2_4s_4_6s": [float(v) for v in shares.mean(0)],
         "regression_loss_by_horizon_0_2s_2_4s_4_6s": [float(v) for v in loss_values.mean(0)],
         "classification_over_regression_gradient_norm": _mean(cls_over_reg),
+        # Agents stationary at t = 49 (< 0.5 m/s) vs the rest, over every supervised agent.
+        "regression_gradient_norm_share_stationary_moving": [
+            float(v) for v in np.array(motion_shares).mean(0)
+        ],
+        "regression_loss_share_stationary_moving": [
+            float(v) for v in np.array(motion_loss_shares).mean(0)
+        ],
     }
 
 
@@ -739,9 +802,58 @@ def core_summary(r: dict, select=None) -> dict:
 
 
 def loss_summary(r: dict) -> dict:
-    sums = r["_sums"]
+    sums = {k: v for k, v in r["_sums"].items() if "motion" not in k}
     weight = sums.get("weight", 0.0)
     return {k: v / weight for k, v in sums.items() if k != "weight"} if weight else {}
+
+
+def motion_composition(r: dict, run_weight: float | None) -> dict:
+    """How a loss with non-focal weight w weights the motion categories (counts from a pass)."""
+    sums = r["_sums"]
+    names = range(len(MOTION_CATEGORIES))
+    focal = np.array([sums.get(f"focal_motion_{i}", 0.0) for i in names])
+    other = np.array([sums.get(f"other_motion_{i}", 0.0) for i in names])
+    out = {
+        "focal_counts": dict(zip(MOTION_CATEGORIES, focal.tolist(), strict=True)),
+        "non_focal_counts": dict(zip(MOTION_CATEGORIES, other.tolist(), strict=True)),
+        "focal_start_rate_when_stationary": _ratio(focal[1], focal[0] + focal[1]),
+        "non_focal_start_rate_when_stationary": _ratio(other[1], other[0] + other[1]),
+        "run_other_agent_weight": run_weight,
+        "by_other_agent_weight": {},
+    }
+    weights = sorted({*PRIOR_WEIGHTS, *([run_weight] if run_weight is not None else [])})
+    for w in weights:
+        weighted = focal + w * other
+        total = weighted.sum()
+        share = weighted / total if total else weighted
+        out["by_other_agent_weight"][f"{w:g}"] = {
+            "loss_weight_share": dict(zip(MOTION_CATEGORIES, share.tolist(), strict=True)),
+            "start_rate_when_stationary": _ratio(weighted[1], weighted[0] + weighted[1]),
+        }
+    return out
+
+
+def d10_summary(r: dict, composition: dict) -> dict:
+    """Focal agents by motion category on this split, with metrics when a model ran."""
+    has = r["has_future"].astype(bool)
+    n = max(int((has & (r["focal_motion"] >= 0)).sum()), 1)
+    categories = {}
+    for index, name in enumerate(MOTION_CATEGORIES):
+        member = has & (r["focal_motion"] == index)
+        entry = {"n": int(member.sum()), "share": float(member.sum() / n)}
+        if "min_fde" in r and member.any():
+            entry.update(
+                minFDE6=_mean(r["min_fde"][member]),
+                MR6=_mean(r["miss"][member]),
+                brier_minFDE6=_mean(r["brier"][member]),
+                probability_of_min_fde_mode=_mean(r["p_win"][member]),
+                collapsed_fraction=_mean(r["spread_max"][member] < COLLAPSE_M),
+                dead_mode_fraction=_mean(r["dead_modes"][member] / r["scale_all_h"].shape[1]),
+            )
+            entry["minFDE6_contribution"] = entry["minFDE6"] * entry["share"]
+            entry["brier_contribution"] = entry["brier_minFDE6"] * entry["share"]
+        categories[name] = entry
+    return {"focal_by_motion": categories, "training_signal": composition}
 
 
 def d4_summary(r: dict, decoder_k: int) -> dict:
@@ -865,6 +977,8 @@ def d6_summary(r: dict) -> dict:
         "mode_query_cosine": _dist(r["mode_query_cos"][keep]) if "mode_query_cos" in r else None,
         "agent_query_norm": _dist(r["agent_query_norm"][keep]) if "agent_query_norm" in r else None,
         "mean_probability_of_min_fde_mode": _mean(r["p_win"][keep]),
+        "brier_excess_mean_one_minus_p_squared": _mean((1.0 - r["p_win"][keep]) ** 2),
+        "min_fde_mode_is_dead_fraction": _mean(r["p_win"][keep] < DEAD_PROB),
         "endpoint_spread_mean_m": _dist(r["spread_mean"][keep]),
         "collapsed_fraction": _mean(r["spread_max"][keep] < COLLAPSE_M),
         "error_of_min_fde_mode_by_horizon_m": {
@@ -1023,6 +1137,19 @@ def interpret(report: dict) -> list[str]:
         flags.append("D6: one mode index is the best mode in >50% of scenarios (mode collapse).")
     if (d6.get("collapsed_fraction") or 0.0) > 0.2:
         flags.append("D6: all 6 endpoints lie within 2 m of each other in >20% of scenarios.")
+    signal = report.get("D10_motion_prior", {}).get("training_signal", {})
+    focal_rate = signal.get("focal_start_rate_when_stationary")
+    run_w = signal.get("run_other_agent_weight")
+    if focal_rate and run_w is not None:
+        weighted = (signal["by_other_agent_weight"].get(f"{run_w:g}") or {}).get(
+            "start_rate_when_stationary"
+        )
+        if weighted is not None and weighted < 0.5 * focal_rate:
+            flags.append(
+                f"D10: in the training loss, stationary agents start moving in {100 * weighted:.0f}%"
+                f" of the weighted cases, but {100 * focal_rate:.0f}% of stationary focal agents "
+                "start: the loss teaches a 'stays put' prior that is wrong for the focal agent."
+            )
     d9 = report.get("D9_gradient_health", {})
     clipped = d9.get("fraction_effective_batches_above_clip")
     if clipped is None:
@@ -1032,6 +1159,12 @@ def interpret(report: dict) -> list[str]:
             f"D9: {100 * clipped:.0f}% of steps exceed the clip norm {MAX_GRAD_NORM:g}. Under AdamW "
             "a uniform rescale mostly cancels, but clipping equalizes batches and so damps "
             "batches with large errors."
+        )
+    still_share = (d9.get("regression_gradient_norm_share_stationary_moving") or [None])[0]
+    if still_share is not None and still_share > 0.4:
+        flags.append(
+            f"D9: agents stationary at t = 49 carry {100 * still_share:.0f}% of the regression "
+            "gradient norm."
         )
     gshare = d9.get("regression_gradient_norm_share_0_2s_2_4s_4_6s")
     if gshare and gshare[2] < 0.2:
@@ -1148,6 +1281,7 @@ def console_summary(report: dict) -> str:
             f"{_f(s['scales_all_modes']['1s']['fraction_below_0.05m'], pct=True)} | dead modes "
             f"{_f(s['dead_mode_fraction'], pct=True)} | collapsed {_f(s['collapsed_fraction'], pct=True)}"
             f" | top-1 {_f(s['top1_mode_accuracy'], pct=True)}"
+            f" | best mode dead {_f(s['min_fde_mode_is_dead_fraction'], pct=True)}"
             + (
                 f" | mode-query cos p50 {_f(s['mode_query_cosine']['p50'], 2)}"
                 if s.get("mode_query_cosine")
@@ -1173,6 +1307,32 @@ def console_summary(report: dict) -> str:
             f"minFDE6 {_f(d8['kinematic_K6']['minFDE6'])} | model/kinematic "
             f"{_f(d8.get('model_minFDE6_over_kinematic_minFDE6'), 2)}"
         )
+    d10 = report.get("D10_motion_prior")
+    if d10:
+        parts = []
+        for name, entry in d10["focal_by_motion"].items():
+            text = f"{name} {_f(entry['share'], pct=True)}"
+            if entry.get("minFDE6") is not None:
+                text += (
+                    f" (minFDE6 {_f(entry['minFDE6'], 2)}, MR6 {_f(entry['MR6'], 2)}, "
+                    f"p {_f(entry['probability_of_min_fde_mode'], 2)})"
+                )
+            parts.append(text)
+        lines.append("D10 focal      " + " | ".join(parts))
+        signal = d10["training_signal"]
+        rates = []
+        for w, v in signal["by_other_agent_weight"].items():
+            share = v["loss_weight_share"]["still_stays"] + v["loss_weight_share"]["still_starts"]
+            rates.append(
+                f"w={w}: start {_f(v['start_rate_when_stationary'], pct=True)}, "
+                f"{_f(share, pct=True)} of the loss"
+            )
+        lines.append(
+            "D10 loss prior stationary agents "
+            + " | ".join(rates)
+            + f" | focal only {_f(signal['focal_start_rate_when_stationary'], pct=True)} start"
+            + f" ({signal.get('source', '')})"
+        )
     d9 = report.get("D9_gradient_health")
     if d9:
         g = d9["regression_gradient_norm_share_0_2s_2_4s_4_6s"]
@@ -1182,6 +1342,12 @@ def console_summary(report: dict) -> str:
             f"{_f((d9['grad_norm_effective_batch_of_2'] or {}).get('p50'), 2)} (above clip "
             f"{_f(d9['fraction_effective_batches_above_clip'], pct=True)}) | regression gradient "
             f"0-2s/2-4s/4-6s {_f(g[0], pct=True)}/{_f(g[1], pct=True)}/{_f(g[2], pct=True)}"
+        )
+        sm = d9.get("regression_gradient_norm_share_stationary_moving") or [None, None]
+        ls = d9.get("regression_loss_share_stationary_moving") or [None, None]
+        lines.append(
+            f"D9 by motion   stationary/moving agents: regression gradient {_f(sm[0], pct=True)}/"
+            f"{_f(sm[1], pct=True)} | regression loss {_f(ls[0], pct=True)}/{_f(ls[1], pct=True)}"
         )
     lines.append("Flags (heuristic):")
     lines += [f"  - {flag}" for flag in report["flags"]] or ["  - none"]
@@ -1301,6 +1467,11 @@ def run(args: argparse.Namespace) -> dict:
     val = timed(
         "val_fp32", model, val_set, val_rows, "intact", "off", geometry=True, kinematic=True
     )
+    run_weight = None
+    if model is not None:
+        run_weight = float(run_args.get("other_agent_weight", 0.5)) if map_model else 0.0
+    report["D10_motion_prior"] = d10_summary(val, motion_composition(val, run_weight))
+    report["D10_motion_prior"]["training_signal"]["source"] = f"{args.val_split} (no train pass)"
     report["D4_decoder_view"] = d4_summary(val, decoder_k)
     report["D8_kinematic"] = d8_summary(val)
     if model is not None:
@@ -1375,6 +1546,9 @@ def run(args: argparse.Namespace) -> dict:
                 kinematic=False,
             )
             d1["train_seen"] = core_summary(seen_result)
+            composition = motion_composition(seen_result, run_weight)
+            composition["source"] = f"{train_split} rows the model trained on (sample)"
+            report["D10_motion_prior"]["training_signal"] = composition
             d1["train_seen_loss_terms"] = loss_summary(seen_result)
             d6["train_seen"] = d6_summary(seen_result)
             if args.grad_batches:
