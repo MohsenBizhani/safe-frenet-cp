@@ -1,6 +1,7 @@
 # Tasks: planner-native conformal tubes + HiVT-Lite-Map
 
-Status: **M0 and M1 done (G0 and G1 passed, merged at `bfca94e`); M2a in progress on `feat/hivt-lite-map`** on branch `feat/planner-native-cp` (from `main` at `cd4b0f1`).
+Status: **M0 and M1 done (G0 and G1 passed, merged at `bfca94e`). M2a done on
+`feat/hivt-lite-map` (G2a passed with `m2a_fix2_focal`). Next: M3a, then M2b.**
 PRs follow milestone boundaries.
 
 Each task lists the requirements it covers. A gate blocks every later milestone until it
@@ -128,22 +129,48 @@ passes or you decide otherwise.
   projected full epoch 22.6 min. The minFDE6 margin over HiVT-Lite is within noise: the
   map model loses 0.227 m on endpoints within 25 m and gains 0.230 m beyond. The brier
   gain over HiVT-Lite is all in mode probabilities. `summarize_run.py` now checks 2.709.
-- [ ] 2.8 Slow-agent deficit: motion diagnostics (D10, D9 stationary/moving gradient, D6
+- [x] 2.8 Slow-agent deficit: motion diagnostics (D10, D9 stationary/moving gradient, D6
   best mode dead) on `m2a_fix1` and HiVT-Lite, then `m2a_fix2_focal` (`m2a_fix1` +
   `--other-agent-weight 0`). Cause, predictions and decision rules: `docs/m2a_audit.md`;
   commands: `docs/m2a_runbook.md` §2.8.
+  **Done. `m2a_fix2_focal` passes G2a on all four checks:** `val_dev` minFDE6 2.136 (fp32;
+  2.137 in the training log), brier-minFDE6 2.706, minADE6 0.963, MR6 0.318 (`m2a_fix1`:
+  2.707 / 3.237 / 1.110 / 0.375). Reserved VRAM 4.29 GB, min free 0.85 GB, 23.2 min per
+  full epoch. The gain over `m2a_fix1` comes from endpoints at 0–50 m (−0.571 m); against
+  HiVT-Lite on the same data it is −0.573 m, mostly 10–50 m (−0.473 m). No collapsed modes
+  in any bin. Non-focal minFDE6 rose from 0.755 to 3.297 (they are no longer trained).
+  **Locked M2b configuration:** `--head oriented --mode-query concat --agent-neighbors
+  all_agents --agent-map-knn 32 --decoder-knn 192 --other-agent-weight 0` (design.md §5;
+  decisions in `docs/decisions.md`).
 
 ## M3a — Post-hoc study on the subset models (CPU)
 
-- [ ] 3.1 Export predictions and run the study for both heads on `val_dev`.
-- [ ] 3.2 **Gate G3a.** Choose the head for M2b: oriented if it cuts the mean `half_d` at
-  window 11 by ≥ 10% at α = 0.1 with matched coverage; otherwise isotropic.
+Commands: `docs/m2b_runbook.md` §1.
+
+- [ ] 3.1 Export predictions and run the study on `val_dev` for `m2a_fix2_focal` (the
+  configuration M2b scales up) and for the matched head pair `m2a_oriented` /
+  `m2a_isotropic`.
+- [ ] 3.2 **Head choice** (before M2b): oriented if its PN-T-sugeno@0.1
+  `mean_half_d_window11_m` is ≥ 10% below the isotropic one at matched coverage; otherwise
+  isotropic. The rule ignores accuracy, and the oriented head was also more accurate in the
+  matched pair (`val_dev` minFDE6 2.953 vs 3.086). If the rule picks isotropic, the
+  recommendation is to keep oriented anyway; either way the user decides and the decision
+  goes into `docs/decisions.md`.
+- [ ] 3.3 **Gate G3a** on `m2a_fix2_focal` (can run on the CPU while M2b trains): the
+  primary comparison gives ≥ +5 pp and passes non-inferiority. Failure action
+  (requirements.md): report C2 for HiVT-Lite only and skip M5; M2b still runs.
 
 ## M2b — Full run (≈ 10–16 GPU-h)
 
-- [ ] 4.1 40 epochs on full `train_fit` with the chosen head, outage-safe schedule, last
-  epoch reported.
-- [ ] 4.2 **Gate G2b** (`val_dev` minFDE6 ≤ 1.50, brier-minFDE6 ≤ 2.15).
+- [ ] 4.1 40 epochs on full `train_fit` with the locked configuration (2.8) and the head
+  from 3.2, outage-safe schedule, last epoch reported (`--select last`). Command:
+  `docs/m2b_runbook.md` §2. Expected about 15.5 h. Do not pull code changes while it runs.
+  Scaling estimate from the subset (not a gate): `val_dev` minFDE6 about 1.6–1.8,
+  brier-minFDE6 about 2.2–2.4.
+- [ ] 4.2 **Gate G2b** (`val_dev` minFDE6 ≤ 1.50, brier-minFDE6 ≤ 2.15), from
+  `scripts/diagnose_m2a.py` (D1 val). `summarize_run.py` reports resources only for this
+  run; its `g2a` field does not apply. If G2b fails, the failure action is to report it;
+  the thresholds are not changed after the result.
 
 ## M3b / M4 — Final evaluation
 

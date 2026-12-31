@@ -227,3 +227,40 @@ Scale: subset results rank configurations. They do not predict absolute full-sca
 numbers. The subset runs see about 0.9 M scenario passes, M2b about 7.2 M, and EMP's
 reported val minFDE6 of 1.39 used about 12 M. HiVT-Lite went from 2.709 (25%, 20 epochs)
 to 2.254 (all of `train_fit`, 30 epochs).
+
+## Result of `m2a_fix2_focal` (Gate G2a passed)
+
+`m2a_fix1` plus `--other-agent-weight 0`. `val_dev`, float32 values from `diagnose_m2a.py`:
+
+| Endpoint distance | Share | HiVT-Lite | `m2a_fix1` | `m2a_fix2_focal` |
+|---|---|---|---|---|
+| 0–10 m | 19.0% | 1.014 | 1.509 | 1.007 |
+| 10–25 m | 17.3% | 3.562 | 4.331 | 2.743 |
+| 25–50 m | 31.7% | 3.724 | 3.314 | 2.680 |
+| 50–80 m | 24.6% | 2.252 | 1.939 | 1.898 |
+| 80 m+ | 7.4% | 2.237 | 1.925 | 2.075 |
+| **All** | | **2.710** | **2.707** | **2.136** |
+
+- Against `m2a_fix1`: −0.570 m, of which 10–25 m −0.275, 25–50 m −0.201 and 0–10 m −0.095.
+  Only 80 m+ got worse (+0.011 m). Against HiVT-Lite on the same data: −0.573 m, mostly
+  25–50 m (−0.331) and 10–25 m (−0.142).
+- brier-minFDE6 2.706 (`m2a_fix1` 3.237). The probability term, mean (1 − p_best)², is
+  0.570 against 0.530, so nearly all of the brier gain is in minFDE6.
+- No collapsed modes in any bin (0–10 m was 11.7%). Dead modes 6.1%, and the best mode is
+  dead in 0.6% of scenarios. Stationary focal agents that start: minFDE6 5.56 → 2.52
+  (HiVT-Lite 2.84).
+- The prediction recorded before the run (minFDE6 2.50–2.60, brier 3.0–3.1) was too
+  pessimistic. It assumed the prior affected only endpoints within 25 m. It also biased
+  agents at moderate speed (endpoints 25–50 m) toward travelling too little.
+- Interpretation for C3: with a training signal that matches the evaluated population,
+  the map helps most for endpoints 10–50 m away (moderate speeds: turns, intersections),
+  where the map model is 23–28% better than HiVT-Lite.
+- Trade-off: non-focal predicted agents are no longer trained (minFDE6 0.755 → 3.297, MR6
+  0.096 → 0.652). They are not used anywhere downstream. A future multi-agent planner
+  would need them trained, for example with a focal/scored role embedding and a non-zero
+  weight.
+- D9 by motion: stationary agents now carry 25% of the regression gradient norm (about
+  68% with weight 0.5).
+
+Decisions: `docs/decisions.md` (3–6). The M2b command and the remaining M3a steps:
+`docs/m2b_runbook.md`.
