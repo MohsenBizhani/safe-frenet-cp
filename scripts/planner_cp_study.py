@@ -164,7 +164,16 @@ def run_planner(args, data, scored, quantiles, run_hash, log) -> tuple[np.ndarra
 
     axes = scale_axes(data["pred"])
     chunks = [positions[i : i + args.chunk_size] for i in range(0, len(positions), args.chunk_size)]
-    todo = [c for c, rows in enumerate(chunks) if not (chunk_dir / f"chunk_{c:05d}.npz").is_file()]
+
+    def saved_rows_match(c):
+        """A chunk of another ``--chunk-size`` holds other rows and must be planned again."""
+        path = chunk_dir / f"chunk_{c:05d}.npz"
+        if not path.is_file():
+            return False
+        with np.load(path) as saved:
+            return np.array_equal(saved["rows"], chunks[c])
+
+    todo = [c for c in range(len(chunks)) if not saved_rows_match(c)]
     print(
         f"planner: {len(positions)} scenarios, {len(plans)} plans each, "
         f"{len(todo)}/{len(chunks)} chunks to go",
@@ -225,7 +234,7 @@ def run_planner(args, data, scored, quantiles, run_hash, log) -> tuple[np.ndarra
                 if not stopped and _over_time(args, start):
                     stopped = True  # let running chunks finish and save them
     log.add("planner", "plan_chunks", time.perf_counter() - start)
-    missing = [c for c in range(len(chunks)) if not (chunk_dir / f"chunk_{c:05d}.npz").is_file()]
+    missing = [c for c in range(len(chunks)) if not saved_rows_match(c)]
     if stopped or missing:
         return None, labels, True
 
@@ -233,6 +242,9 @@ def run_planner(args, data, scored, quantiles, run_hash, log) -> tuple[np.ndarra
     for c in range(len(chunks)):
         with np.load(chunk_dir / f"chunk_{c:05d}.npz") as saved:
             results[saved["rows"]] = saved["results"]
+    # NaN would read as "feasible" and "overlap" in the statistics.
+    if np.isnan(results[positions, :, study.PLAN_FIELDS.index("feasible")]).any():
+        raise RuntimeError(f"{chunk_dir} does not cover every scenario")
     return results, labels, False
 
 

@@ -298,6 +298,12 @@ def test_study_end_to_end_with_resume(setup, capsys):
                 t = report["arms"][f"{geometry}-T-{weighting}@{alpha}"]["q"]
                 assert t <= p + 1e-12
     assert "Gate G1" in (tmp / "study" / "report.md").read_text(encoding="utf-8")
+    # A rerun with another chunk size must not reuse chunks that hold other rows.
+    assert planner_cp_study.main([*args, "--chunk-size=8"]) == 0
+    rerun = json.loads((tmp / "study" / "report.json").read_text(encoding="utf-8"))
+    for label, arm in report["arms"].items():
+        for name in ("feasible_rate", "true_overlap_rate"):
+            assert rerun["arms"][label]["planner"][name] == arm["planner"][name], label
     with pytest.raises(ValFinalLocked):
         planner_cp_study.main([*args, "--eval-split=val_final"])
     with pytest.raises(SystemExit):
