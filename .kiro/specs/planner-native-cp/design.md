@@ -521,7 +521,7 @@ references: list of [N_i, 2] float64 polylines (focal frame), one per scenario
 - **Preregistration (`docs/preregistration.md`, committed before any `val_final` access).**
   It records:
   - checkpoint SHA-256 values;
-  - code commit and analysis config hash;
+  - code commit and one analysis config hash per preregistered analysis;
   - the primary endpoint and tests (§4.2) and the non-inferiority margin;
   - α values and the arm list;
   - the H1–H6 thresholds.

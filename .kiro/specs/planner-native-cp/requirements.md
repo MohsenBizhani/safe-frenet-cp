@@ -56,8 +56,9 @@ q = 2.1552, coverage 0.902; planner `feasible_rate` 0.974 (no CP) vs 0.746 (Suge
    a validation set that shares any id with `val_final.csv`.
 4. WHEN an analysis script is asked to evaluate `val_final`, IT SHALL refuse unless:
    `--prereg <file>` points to a committed preregistration file; the git working tree is
-   clean; and the checkpoint SHA-256 values and analysis config hash match those recorded
-   in that file. Every access SHALL append a line to `runs/val_final_access.jsonl`.
+   clean; the code under `src/`, `scripts/`, `cpp/` and `splits/` is that of the recorded
+   commit; and the checkpoint SHA-256 values and the analysis config hash are among those
+   recorded in that file. Every access SHALL append a line to `runs/val_final_access.jsonl`.
 5. Model weights SHALL be fit on `train_fit` (or a fixed hash subset of it) only.
    Conformal quantiles SHALL be computed on `train_calibration ∩ E` only. No checkpoint
    selection, early stopping, hyperparameter choice or normalization statistic SHALL use
@@ -223,4 +224,4 @@ q = 2.1552, coverage 0.902; planner `feasible_rate` 0.974 (no CP) vs 0.746 (Suge
 | H3 | MR6 | 0.334 | ≤ 0.20 | ≤ 0.18 |
 | H4 | Δ`feasible_rate`, PN-T vs ISO-P at α = 0.1 (each predictor) | — | ≥ +5 pp | ≥ +10 pp |
 | H5 | `true_overlap_rate` non-inferiority (R9.3) | — | pass | pass with Δ ≤ 0 |
-| H6 | Mean `half_d` at window 11, PN-T / PN-P | — | ≤ 1.0 (holds by construction; sanity check) | ≤ 0.9 |
+| H6 | Mean `half_d` at window 11, PN-T / PN-P | — | ≤ 1.0 (sanity check: T boxes lie inside P boxes, but only boxes that reach the ego are averaged) | ≤ 0.9 |

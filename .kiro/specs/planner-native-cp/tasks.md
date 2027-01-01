@@ -1,8 +1,9 @@
 # Tasks: planner-native conformal tubes + HiVT-Lite-Map
 
-Status: **M0–M2b done and the M3b planner study done. G0, G1 and G2a passed; G2b not met.
-M3a (head comparison, G3a) not reported. Next: M4.** M0–M1 are merged (`bfca94e`); M2
-onwards is on `feat/hivt-lite-map` (PR #9).
+Status: **M0–M3a and the M3b planner study done. G0, G1, G2a and G3a passed; G2b not met.
+M4 scripts and the preregistration draft are written; the `val_dev` dry runs, latency and
+locking are pending.** M0–M1 are merged (`bfca94e`); M2 onwards is on `feat/hivt-lite-map`
+(PR #9).
 PRs follow milestone boundaries.
 
 Each task lists the requirements it covers. A gate blocks every later milestone until it
@@ -146,23 +147,30 @@ passes or you decide otherwise.
 
 ## M3a — Post-hoc study on the subset models (CPU)
 
-Commands: `docs/m2b_runbook.md` §1.
+Commands: `docs/m2b_runbook.md` §1. The results were reported after M2b had run.
 
-**Not reported.** No results for 3.1–3.3 were recorded before M2b ran. M3b (5.1) answers
-the G3a question on the full model.
-
-- [ ] 3.1 Export predictions and run the study on `val_dev` for `m2a_fix2_focal` (the
+- [x] 3.1 Export predictions and run the study on `val_dev` for `m2a_fix2_focal` (the
   configuration M2b scales up) and for the matched head pair `m2a_oriented` /
   `m2a_isotropic`.
+  Done. PN-T-sugeno vs ISO-P-sugeno at α = 0.1:
+
+  | run | feasible | Δ | true overlap | PN-T coverage |
+  |---|---|---|---|---|
+  | `m2a_oriented` | 0.8327 vs 0.7218 | +11.09 pp | 0.0191 vs 0.0313 | 0.9010 |
+  | `m2a_isotropic` | 0.8359 vs 0.7189 | +11.70 pp | 0.0198 vs 0.0311 | 0.9000 |
+  | `m2a_fix2_focal` | 0.8623 vs 0.7534 | +10.89 pp | 0.0173 vs 0.0283 | 0.9030 |
 - [ ] 3.2 **Head choice** (before M2b): oriented if its PN-T-sugeno@0.1
   `mean_half_d_window11_m` is ≥ 10% below the isotropic one at matched coverage; otherwise
   isotropic. The rule ignores accuracy, and the oriented head was also more accurate in the
   matched pair (`val_dev` minFDE6 2.953 vs 3.086). If the rule picks isotropic, the
   recommendation is to keep oriented anyway; either way the user decides and the decision
   goes into `docs/decisions.md`.
-- [ ] 3.3 **Gate G3a** on `m2a_fix2_focal` (can run on the CPU while M2b trains): the
+  M2b used the oriented head. The `half_d` values are not recorded yet (command:
+  `docs/m4_runbook.md` §1).
+- [x] 3.3 **Gate G3a** on `m2a_fix2_focal` (can run on the CPU while M2b trains): the
   primary comparison gives ≥ +5 pp and passes non-inferiority. Failure action
   (requirements.md): report C2 for HiVT-Lite only and skip M5; M2b still runs.
+  **Passed:** +10.89 pp, with lower true overlap than ISO-P (0.0173 vs 0.0283).
 
 ## M2b — Full run (≈ 10–16 GPU-h)
 
@@ -194,16 +202,19 @@ the G3a question on the full model.
   - PN-T-none@0.1: feasible 0.8916, overlap 0.0165, coverage 0.9059, area 135.5 m²,
     `half_d` 3.40 / 4.82 m.
   - `no_cp` reference: feasible 0.9692, overlap 0.0164, area 53.3 m².
-  - **Open question for the report:** PN-T overlap is the same as with no tubes (0.0162 vs
-    0.0164). Feasible-only overlap per arm is in `report.json`
-    (`true_overlap_rate_feasible_only`) and has not been reported.
-  - Latency (R5.4) **not done**: no script exists yet.
+  - PN-T overlap over all scenarios is about the same as with no tubes (0.0162 vs 0.0164).
+  - Among each arm's feasible plans, true overlaps were: `no_cp` 114 of 12,056, ISO-P 1 of
+    9,836, PN-T-sugeno 4 of 11,013, PN-T-none 7 of 11,091. The sets differ between arms;
+    rerunning the study adds the paired comparison on common scenarios.
+  - Latency (R5.4): `scripts/latency_report.py` is written and **not yet run** on the GPU
+    (`docs/m4_runbook.md` §2).
 - [ ] 5.2 Write and commit `docs/preregistration.md` (checkpoint hashes, commit, config
-  hash, primary endpoint, margins, thresholds).
-  **Needs first:** a script for `val_final` accuracy metrics with bootstrap CIs (5.3), under
-  the preregistration lock. None exists: `diagnose_m2a.py` refuses `val_final`,
-  `planner_cp_study.py` computes no accuracy metrics and `eval_sugeno_cp.py` only builds
-  HiVT-Lite. Open decisions: 7 and 8 in `docs/decisions.md`.
+  hashes, primary endpoint, margins, thresholds).
+  **Draft written, not locked** (no JSON block). Scripts: `scripts/eval_accuracy.py`
+  (accuracy with bootstrap CIs), `scripts/prereg_values.py` (locked values and commands);
+  the lock now also checks the code commit. Remaining: review, `val_dev` dry runs
+  (`docs/m4_runbook.md`), fill the blanks, lock. Open decisions: 7 and 10 in
+  `docs/decisions.md`.
 - [ ] 5.3 Single `val_final` run of the study for HiVT-Lite and HiVT-Lite-Map; accuracy
   metrics with bootstrap CIs; H1–H6 marked met or not met; disclosures (design.md §9).
 - [ ] 5.4 (Optional) AV2 test-server export, accuracy only.
