@@ -1,0 +1,862 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>safe-frenet-cp · Planner-native conformal tubes</title>
+<meta name="description" content="One trajectory prediction, three conformal uncertainty sets, one Frenet planner, on Argoverse 2 scenarios.">
+<style>
+  :root {
+    --bg: #0b1120; --card: #0f172a; --line: #1e293b; --line-2: #334155;
+    --text: #e2e8f0; --muted: #94a3b8; --green: #22c55e; --red: #ef4444;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); }
+  body {
+    min-height: 100vh; display: flex; flex-direction: column; gap: 10px; padding: 14px 18px 10px;
+    font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Inter, Roboto, sans-serif;
+  }
+  button, input, summary { font: inherit; color: inherit; }
+  button:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px solid #60a5fa; outline-offset: 2px; }
+  header { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 10px; }
+  h1 { margin: 0; font-size: 20px; letter-spacing: -0.01em; }
+  .sub { margin: 2px 0 0; color: var(--muted); }
+  .pills { display: flex; flex-wrap: wrap; gap: 6px; }
+  .pill {
+    background: var(--card); border: 1px solid var(--line); border-radius: 999px;
+    padding: 5px 12px; cursor: pointer; font-size: 13px;
+  }
+  .pill:hover { border-color: var(--line-2); }
+  .pill[aria-pressed="true"] { background: #1e293b; border-color: #64748b; font-weight: 600; }
+  .pill b { color: var(--muted); font-weight: 500; margin-right: 6px; }
+  .why { margin: 0; color: var(--muted); font-size: 12.5px; }
+  .panels { flex: 1; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; min-height: 500px; }
+  .panels.overlay { grid-template-columns: minmax(0, 1fr); }
+  .panel {
+    position: relative; display: flex; flex-direction: column; overflow: hidden;
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+  }
+  .panel::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 3px; background: var(--accent); }
+  .head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; padding: 12px 14px 8px; }
+  .head h2 { margin: 0; font-size: 15px; font-weight: 700; }
+  .head h2 span { color: var(--accent); }
+  .head p { margin: 1px 0 0; color: var(--muted); font-size: 12px; }
+  .badges { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+  .badge {
+    font-size: 11.5px; font-weight: 800; letter-spacing: .06em; white-space: nowrap;
+    border-radius: 999px; padding: 3px 10px; border: 1px solid;
+  }
+  .badge.ok { color: #4ade80; background: rgba(34, 197, 94, .14); border-color: rgba(34, 197, 94, .55); }
+  .badge.bad { color: #f87171; background: rgba(239, 68, 68, .14); border-color: rgba(239, 68, 68, .6); }
+  .stage { position: relative; flex: 1; min-height: 340px; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+  canvas.dragging { cursor: grabbing; }
+  .live {
+    position: absolute; left: 10px; top: 8px; pointer-events: none; font-size: 12px; font-weight: 700;
+    color: #fecaca; background: rgba(127, 29, 29, .85); border: 1px solid rgba(248, 113, 113, .7);
+    border-radius: 8px; padding: 3px 9px;
+  }
+  .metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1px; margin: 0; background: var(--line); border-top: 1px solid var(--line); }
+  .metrics div { background: var(--card); padding: 6px 12px; }
+  .metrics dt { color: var(--muted); font-size: 11px; }
+  .metrics dd { margin: 0; font-variant-numeric: tabular-nums; font-weight: 600; }
+  .controls {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px;
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 8px 12px;
+  }
+  .btn { background: #1e293b; border: 1px solid var(--line-2); border-radius: 8px; padding: 4px 12px; cursor: pointer; }
+  .btn:hover { background: #273449; }
+  #play { width: 44px; height: 30px; display: grid; place-items: center; padding: 0; }
+  #play svg { width: 12px; height: 12px; fill: currentColor; }
+  .seg { display: inline-flex; border: 1px solid var(--line-2); border-radius: 8px; overflow: hidden; }
+  .seg button { background: transparent; border: 0; padding: 4px 10px; cursor: pointer; }
+  .seg button[aria-pressed="true"] { background: #334155; font-weight: 600; }
+  .timeline { flex: 1 1 260px; display: flex; align-items: center; gap: 10px; }
+  .timeline input { flex: 1; accent-color: #60a5fa; }
+  #clock { min-width: 150px; font-variant-numeric: tabular-nums; color: var(--muted); }
+  label.toggle { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; white-space: nowrap; }
+  label.toggle input { accent-color: #60a5fa; }
+  footer { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 16px; color: var(--muted); font-size: 12.5px; }
+  footer strong { color: var(--text); font-variant-numeric: tabular-nums; }
+  details summary { cursor: pointer; }
+  details[open] { flex-basis: 100%; }
+  .about { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 4px 16px; margin-top: 6px; color: var(--text); }
+  .about h3 { font-size: 13px; margin: 10px 0 4px; }
+  .about ul { margin: 0 0 10px; padding-left: 18px; color: var(--muted); }
+  .missing { margin: auto; max-width: 560px; text-align: center; color: var(--muted); }
+  .missing code { color: var(--text); background: var(--card); padding: 2px 6px; border-radius: 6px; }
+  @media (max-width: 1000px) {
+    .panels { grid-template-columns: minmax(0, 1fr); }
+    .stage { min-height: 420px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Planner-native conformal tubes</h1>
+    <p class="sub">One prediction, three uncertainty sets, one Frenet planner · Argoverse 2 <code>val_dev</code></p>
+  </div>
+  <nav class="pills" id="pills" aria-label="Scenarios"></nav>
+</header>
+<p class="why" id="why"></p>
+<main class="panels" id="panels"></main>
+<section class="controls" aria-label="Playback">
+  <button class="btn" id="play" aria-label="Play or pause">
+    <svg viewBox="0 0 12 12" id="icon-play"><path d="M2 1l9 5-9 5z"/></svg>
+    <svg viewBox="0 0 12 12" id="icon-pause"><path d="M2 1h3v10H2zM7 1h3v10H7z"/></svg>
+  </button>
+  <span class="seg" id="speeds" role="group" aria-label="Speed"></span>
+  <span class="timeline">
+    <input id="scrub" type="range" min="-5" max="6" step="0.01" value="0" aria-label="Time in seconds">
+    <span id="clock"></span>
+  </span>
+  <label class="toggle"><input type="checkbox" id="t-modes" checked> Predicted modes</label>
+  <span class="seg" role="group" aria-label="Tube layers">
+    <button id="t-envelope" aria-pressed="true">Envelope + window</button>
+    <button id="t-window" aria-pressed="false">Window only</button>
+  </span>
+  <label class="toggle"><input type="checkbox" id="t-map" checked> Map</label>
+  <label class="toggle"><input type="checkbox" id="t-overlay"> Overlay</label>
+  <label class="toggle"><input type="checkbox" id="t-follow" checked> Follow camera</label>
+  <button class="btn" id="reset">Reset view</button>
+</section>
+<footer>
+  <span id="summary"></span>
+  <span>Drag to pan · wheel to zoom · space to play · Data: Argoverse 2, CC BY-NC-SA 4.0</span>
+  <details><summary>About this demo</summary><div class="about" id="about"></div></details>
+</footer>
+
+<script id="demo-data" type="application/json">null</script>
+<script>
+"use strict";
+const ARMS = [
+  { id: "ISO-P-sugeno", role: "Baseline", name: "ISO-P", color: "#f59e0b",
+    desc: "Discs around each step; one mode must hold the whole future" },
+  { id: "PN-T-sugeno", role: "Preregistered", name: "PN-T (Sugeno)", color: "#60a5fa",
+    desc: "The planner's own (s, d) boxes; some mode holds each step" },
+  { id: "PN-T-none", role: "Recommended", name: "PN-T (No Weight)", color: "#34d399",
+    desc: "The same boxes without the hand-set Sugeno scaling" },
+];
+const GREEN = "#22c55e", RED = "#ef4444", CYAN = "#22d3ee";
+const T_MIN = -5, T_MAX = 6, LEAD_IN = -1.5, WINDOW = 0.5;
+const $ = (id) => document.getElementById(id);
+const fmt = (n) => n.toLocaleString("en-US");
+
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+
+const state = {
+  t: 0, playing: false, speed: 1, hold: 0,
+  modes: true, map: true, envelope: true, overlay: false, follow: true,
+  zoom: 1, pan: { x: 0, y: 0 }, cam: null, index: 0,
+};
+let data = null, scene = null, views = [], observer = null;
+
+// ---------------------------------------------------------------------------- geometry
+
+// Appends a rounded rectangle (clockwise) to the current path.
+function roundRect(g, x, y, w, h, r) {
+  r = Math.max(0, Math.min(r, w / 2, h / 2));
+  g.moveTo(x + r, y);
+  g.arcTo(x + w, y, x + w, y + h, r);
+  g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r);
+  g.arcTo(x, y, x + w, y, r);
+  g.closePath();
+}
+
+// One path of all boxes: with the nonzero fill rule, filling it fills their union.
+// box: [t_start, t_end, x, y, half_width, half_length, corner_radius] in meters
+function unionPath(g, T, boxes) {
+  g.beginPath();
+  for (const [, , x, y, hw, hh, r] of boxes) {
+    roundRect(g, T.X(x - hw - r), T.Y(y + hh + r), 2 * (hw + r) * T.ppm, 2 * (hh + r) * T.ppm, r * T.ppm);
+  }
+}
+
+function polyline(g, T, points) {
+  g.beginPath();
+  points.forEach(([x, y], i) => (i ? g.lineTo(T.X(x), T.Y(y)) : g.moveTo(T.X(x), T.Y(y))));
+}
+
+const lerp = (a, b, f) => a + (b - a) * f;
+
+// Position of a 0.1 s sampled path at time t >= 0.
+function at(path, t) {
+  const f = Math.max(0, Math.min(t / 0.1, path.length - 1));
+  const i = Math.floor(f), j = Math.min(i + 1, path.length - 1);
+  return [lerp(path[i][0], path[j][0], f - i), lerp(path[i][1], path[j][1], f - i)];
+}
+
+function headingAlong(path, t, fallback, span = 0.3) {
+  const a = at(path, t - span), b = at(path, t + span);
+  const dx = b[0] - a[0], dy = b[1] - a[1];
+  return Math.hypot(dx, dy) > 0.25 ? Math.atan2(dy, dx) : fallback;
+}
+
+function focalPose(t) {
+  const history = scene.history;
+  const last = history[history.length - 1];
+  if (t <= 0) {
+    let i = 0;
+    while (i + 1 < history.length && history[i + 1][0] <= t) i++;
+    const a = history[i], b = history[Math.min(i + 1, history.length - 1)];
+    const f = b[0] > a[0] ? Math.max(0, Math.min((t - a[0]) / (b[0] - a[0]), 1)) : 0;
+    return { x: lerp(a[1], b[1], f), y: lerp(a[2], b[2], f), heading: a[3] };
+  }
+  const [x, y] = at(scene.future, t);
+  return { x, y, heading: headingAlong(scene.future, t, last[3], 0.5) };
+}
+
+function egoPose(arm, t) {
+  const path = scene.arms[arm].path;
+  const [x, y] = at(path, t);
+  return { x, y, heading: headingAlong(path, t, Math.PI / 2) };
+}
+
+// ---------------------------------------------------------------------------- camera
+
+// The box (center and size in meters) the shared camera should show at time t.
+function cameraTarget(t) {
+  if (!state.follow) {
+    const [x0, y0, x1, y1] = scene.view;
+    return { x: (x0 + x1) / 2, y: (y0 + y1) / 2, w: x1 - x0, h: y1 - y0 };
+  }
+  const tau = Math.max(t, 0), points = [];
+  for (const arm of ARMS) {
+    for (const s of [tau, Math.min(tau + 2, T_MAX)]) points.push(egoPose(arm.id, s));
+  }
+  points.push(focalPose(t), focalPose(Math.min(t + 2, T_MAX)));
+  const xs = points.map((p) => p.x), ys = points.map((p) => p.y);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  return { x: (x0 + x1) / 2, y: (y0 + y1) / 2, w: Math.max(x1 - x0 + 14, 26), h: Math.max(y1 - y0 + 14, 34) };
+}
+
+function moveCamera(elapsed) {
+  const target = cameraTarget(state.t);
+  if (!state.cam) { state.cam = target; return; }
+  const f = 1 - Math.exp(-elapsed / 0.35);
+  for (const key of ["x", "y", "w", "h"]) {
+    const gap = target[key] - state.cam[key];
+    state.cam[key] = Math.abs(gap) < 0.01 ? target[key] : state.cam[key] + gap * f;
+  }
+}
+
+function transform(view) {
+  const base = Math.min(view.w / state.cam.w, view.h / state.cam.h);
+  const ppm = base * state.zoom;
+  const cx = state.cam.x + state.pan.x, cy = state.cam.y + state.pan.y;
+  return {
+    ppm, cx, cy, base,
+    X: (x) => view.w / 2 + (x - cx) * ppm,
+    Y: (y) => view.h / 2 - (y - cy) * ppm,
+  };
+}
+
+function zoomAt(view, px, py, factor) {
+  const T = transform(view);
+  const wx = T.cx + (px - view.w / 2) / T.ppm, wy = T.cy - (py - view.h / 2) / T.ppm;
+  state.zoom = Math.max(0.35, Math.min(state.zoom * factor, 8));
+  const ppm = T.base * state.zoom;
+  state.pan.x = wx - (px - view.w / 2) / ppm - state.cam.x;
+  state.pan.y = wy + (py - view.h / 2) / ppm - state.cam.y;
+}
+
+function attachCamera(view) {
+  const canvas = view.canvas, pointers = new Map();
+  canvas.addEventListener("wheel", (event) => {
+    event.preventDefault();
+    zoomAt(view, event.offsetX, event.offsetY, Math.exp(-event.deltaY * 0.0015));
+  }, { passive: false });
+  canvas.addEventListener("pointerdown", (event) => {
+    canvas.setPointerCapture(event.pointerId);
+    pointers.set(event.pointerId, [event.offsetX, event.offsetY]);
+    canvas.classList.add("dragging");
+  });
+  canvas.addEventListener("pointermove", (event) => {
+    const previous = pointers.get(event.pointerId);
+    if (!previous) return;
+    const next = [event.offsetX, event.offsetY];
+    if (pointers.size === 2) {
+      const other = [...pointers.entries()].find(([id]) => id !== event.pointerId)[1];
+      const before = Math.hypot(previous[0] - other[0], previous[1] - other[1]);
+      const after = Math.hypot(next[0] - other[0], next[1] - other[1]);
+      if (before > 0) zoomAt(view, (next[0] + other[0]) / 2, (next[1] + other[1]) / 2, after / before);
+    } else {
+      const { ppm } = transform(view);
+      state.pan.x -= (next[0] - previous[0]) / ppm;
+      state.pan.y += (next[1] - previous[1]) / ppm;
+    }
+    pointers.set(event.pointerId, next);
+  });
+  const release = (event) => {
+    pointers.delete(event.pointerId);
+    if (!pointers.size) canvas.classList.remove("dragging");
+  };
+  canvas.addEventListener("pointerup", release);
+  canvas.addEventListener("pointercancel", release);
+  canvas.addEventListener("dblclick", resetCamera);
+}
+
+function resetCamera() {
+  state.zoom = 1;
+  state.pan = { x: 0, y: 0 };
+}
+
+// ---------------------------------------------------------------------------- tubes
+
+function fillUnion(g, T, boxes, color, alpha) {
+  unionPath(g, T, boxes);
+  g.globalAlpha = alpha;
+  g.fillStyle = color;
+  g.fill();
+  g.globalAlpha = 1;
+}
+
+// Only the union's outline: stroke every box on a scratch canvas, then erase the interior.
+function outlineUnion(view, g, T, boxes, color, alpha, width, glow = 0) {
+  if (!boxes.length) return;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const [, , x, y, hw, hh, r] of boxes) {
+    x0 = Math.min(x0, T.X(x - hw - r));
+    x1 = Math.max(x1, T.X(x + hw + r));
+    y0 = Math.min(y0, T.Y(y + hh + r));
+    y1 = Math.max(y1, T.Y(y - hh - r));
+  }
+  const d = view.dpr, pad = width + 2;
+  const left = Math.max(0, Math.floor((x0 - pad) * d)), top = Math.max(0, Math.floor((y0 - pad) * d));
+  const w = Math.min(view.scratch.width, Math.ceil((x1 + pad) * d)) - left;
+  const h = Math.min(view.scratch.height, Math.ceil((y1 + pad) * d)) - top;
+  if (w <= 0 || h <= 0) return;
+  const s = view.scratch.getContext("2d");
+  s.setTransform(1, 0, 0, 1, 0, 0);
+  s.clearRect(left, top, w, h);
+  s.setTransform(d, 0, 0, d, 0, 0);
+  unionPath(s, T, boxes);
+  s.strokeStyle = color;
+  s.lineWidth = 2 * width;
+  s.stroke();
+  s.globalCompositeOperation = "destination-out";
+  s.fillStyle = "#000";
+  s.fill();
+  s.globalCompositeOperation = "source-over";
+  g.save();
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.globalAlpha = alpha;
+  if (glow) {
+    g.shadowColor = color;
+    g.shadowBlur = glow * d;
+  }
+  g.drawImage(view.scratch, left, top, w, h, left, top, w, h);
+  g.restore();
+}
+
+// Faint: the envelope of the windows still to come. Bright: the 0.5 s window active now.
+function drawTubes(g, view, T, t) {
+  const slot = Math.min(Math.floor(t / WINDOW + 1e-6), Math.round(T_MAX / WINDOW) - 1);
+  const start = slot * WINDOW, shared = view.arms.length > 1;
+  for (const arm of view.arms) {
+    const boxes = scene.arms[arm.id].boxes;
+    if (state.envelope) {
+      const future = boxes.filter((b) => b[1] > start + 0.01);
+      fillUnion(g, T, future, arm.color, shared ? 0.04 : 0.08);
+      outlineUnion(view, g, T, future, arm.color, 0.35, 1);
+    }
+    const active = boxes.filter((b) => Math.abs(b[0] - start) < 0.01);
+    fillUnion(g, T, active, arm.color, shared ? 0.08 : 0.2);
+    outlineUnion(view, g, T, active, arm.color, 1, shared ? 1.5 : 2);
+  }
+}
+
+// ---------------------------------------------------------------------------- drawing
+
+function drawGrid(g, view, T) {
+  g.strokeStyle = "#131d33";
+  g.lineWidth = 1;
+  const step = 10;
+  const left = T.cx - view.w / 2 / T.ppm, right = T.cx + view.w / 2 / T.ppm;
+  const bottom = T.cy - view.h / 2 / T.ppm, top = T.cy + view.h / 2 / T.ppm;
+  g.beginPath();
+  for (let x = Math.ceil(left / step) * step; x <= right; x += step) { g.moveTo(T.X(x), 0); g.lineTo(T.X(x), view.h); }
+  for (let y = Math.ceil(bottom / step) * step; y <= top; y += step) { g.moveTo(0, T.Y(y)); g.lineTo(view.w, T.Y(y)); }
+  g.stroke();
+}
+
+function drawRoad(g, view, T) {
+  if (state.map) {
+    g.fillStyle = "#141f37";
+    for (const road of scene.roads) { polyline(g, T, road); g.closePath(); g.fill(); }
+    g.lineWidth = 1.2;
+    g.strokeStyle = "#34486e";
+    for (const line of scene.lanes) { polyline(g, T, line); g.stroke(); }
+    g.setLineDash([3, 4]);
+    g.strokeStyle = "#475a80";
+    for (const line of scene.crosswalks) { polyline(g, T, line); g.stroke(); }
+    g.setLineDash([]);
+  }
+  g.strokeStyle = "rgba(148, 163, 184, .28)";
+  g.setLineDash([8, 8]);
+  for (const x of [-data.meta.corridor, data.meta.corridor]) {
+    g.beginPath();
+    g.moveTo(T.X(x), 0);
+    g.lineTo(T.X(x), view.h);
+    g.stroke();
+  }
+  g.setLineDash([]);
+}
+
+function drawModes(g, T, t) {
+  if (!state.modes || t < 0) return;
+  const top = Math.max(...scene.probability);
+  scene.modes.forEach((mode, m) => {
+    const weight = scene.probability[m] / top;
+    g.globalAlpha = 0.25 + 0.6 * weight;
+    g.strokeStyle = CYAN;
+    g.lineWidth = 1 + weight;
+    polyline(g, T, mode);
+    g.stroke();
+    const [x, y] = at(mode, t);
+    g.fillStyle = CYAN;
+    g.beginPath();
+    g.arc(T.X(x), T.Y(y), 2.5, 0, 2 * Math.PI);
+    g.fill();
+  });
+  g.globalAlpha = 1;
+}
+
+function drawTracks(g, T, t) {
+  g.lineCap = "round";
+  g.lineWidth = 2.5;
+  g.strokeStyle = "#8291ab";
+  polyline(g, T, scene.history.filter((h) => h[0] <= Math.min(t, 0) + 1e-6).map((h) => [h[1], h[2]]));
+  g.stroke();
+  if (t < 0) return;
+  g.strokeStyle = "rgba(248, 250, 252, .35)";
+  g.lineWidth = 1.5;
+  g.setLineDash([4, 5]);
+  polyline(g, T, scene.future);
+  g.stroke();
+  g.setLineDash([]);
+  g.strokeStyle = "#f8fafc";
+  g.lineWidth = 2.5;
+  polyline(g, T, [...scene.future.slice(0, Math.floor(t / 0.1) + 1), at(scene.future, t)]);
+  g.stroke();
+}
+
+function drawPath(g, T, points, color, dashed, width, alpha) {
+  g.globalAlpha = alpha;
+  g.lineJoin = "round";
+  g.lineCap = "round";
+  g.setLineDash([]);
+  g.strokeStyle = "#0b1120";
+  g.lineWidth = width + 3;
+  polyline(g, T, points);
+  g.stroke();
+  g.setLineDash(dashed ? [9, 7] : []);
+  g.strokeStyle = color;
+  g.lineWidth = width;
+  g.stroke();
+  g.setLineDash([]);
+  g.globalAlpha = 1;
+}
+
+function drawCar(g, T, pose, fill, outline, alpha) {
+  const length = data.meta.car_length * T.ppm, width = data.meta.car_width * T.ppm;
+  g.save();
+  g.globalAlpha = alpha;
+  g.translate(T.X(pose.x), T.Y(pose.y));
+  g.rotate(-pose.heading);
+  g.beginPath();
+  roundRect(g, -length / 2, -width / 2, length, width, width * 0.28);
+  g.fillStyle = fill;
+  g.fill();
+  g.lineWidth = 1.5;
+  g.strokeStyle = outline;
+  g.stroke();
+  g.fillStyle = "rgba(11, 17, 32, .72)";
+  g.beginPath();
+  g.moveTo(length * 0.08, -width * 0.38);
+  g.lineTo(length * 0.24, -width * 0.3);
+  g.lineTo(length * 0.24, width * 0.3);
+  g.lineTo(length * 0.08, width * 0.38);
+  g.closePath();
+  g.fill();
+  g.fillStyle = "#fef3c7";
+  for (const side of [-0.36, 0.2]) g.fillRect(length * 0.44, width * side, length * 0.04, width * 0.16);
+  g.restore();
+}
+
+function drawFocal(g, T, pose, hit) {
+  const color = hit ? RED : "#e2e8f0";
+  if (["pedestrian", "cyclist", "riderless_bicycle"].includes(scene.focal_type)) {
+    g.fillStyle = color;
+    g.beginPath();
+    g.arc(T.X(pose.x), T.Y(pose.y), Math.max(4, 0.6 * T.ppm), 0, 2 * Math.PI);
+    g.fill();
+  } else {
+    drawCar(g, T, pose, color, "#0b1120", 1);
+  }
+}
+
+function drawAlerts(g, view, T, t, pulse) {
+  if (t < 0) return "";
+  const k = Math.round(t / 0.1), messages = [];
+  for (const arm of view.arms) {
+    const result = scene.arms[arm.id];
+    const depth = result.penetration[k];
+    if (depth > 0) {
+      const entered = (result.penetrated[k] || []).map((i) => result.boxes[i]);
+      fillUnion(g, T, entered, RED, 0.06 + 0.12 * pulse);
+      outlineUnion(view, g, T, entered, RED, 0.5 + 0.5 * pulse, 2.5, 14 * pulse);
+      g.save();
+      g.strokeStyle = `rgba(239, 68, 68, ${0.45 + 0.55 * pulse})`;
+      const ego = egoPose(arm.id, t);
+      g.lineWidth = 3;
+      g.beginPath();
+      g.arc(T.X(ego.x), T.Y(ego.y), (1.8 + 1.2 * pulse) * T.ppm, 0, 2 * Math.PI);
+      g.stroke();
+      g.restore();
+      messages.push(`${view.arms.length > 1 ? arm.name + ": " : ""}inside a tube, ${depth.toFixed(1)} m`);
+    }
+    if (result.hits.includes(k)) {
+      const focal = focalPose(t);
+      g.save();
+      g.strokeStyle = RED;
+      g.setLineDash([5, 4]);
+      g.lineWidth = 2;
+      g.strokeRect(T.X(focal.x - data.meta.car_width), T.Y(focal.y + data.meta.car_length),
+        2 * data.meta.car_width * T.ppm, 2 * data.meta.car_length * T.ppm);
+      g.restore();
+      messages.push(`${view.arms.length > 1 ? arm.name + ": " : ""}hits the recorded track`);
+    }
+  }
+  return messages.join(" · ");
+}
+
+// The cache has no ego history, so before t = 0 only the ego's start pose is outlined.
+function drawEgoStart(g, T, arm) {
+  const pose = egoPose(arm, 0);
+  const length = data.meta.car_length * T.ppm, width = data.meta.car_width * T.ppm;
+  g.save();
+  g.translate(T.X(pose.x), T.Y(pose.y));
+  g.rotate(-pose.heading);
+  g.setLineDash([4, 3]);
+  g.strokeStyle = "#94a3b8";
+  g.lineWidth = 1.5;
+  g.beginPath();
+  roundRect(g, -length / 2, -width / 2, length, width, width * 0.28);
+  g.stroke();
+  g.restore();
+  g.fillStyle = "#94a3b8";
+  g.font = "11px ui-sans-serif, system-ui, sans-serif";
+  g.textAlign = "left";
+  g.fillText("ego at t = 0", T.X(pose.x) + width * 0.9, T.Y(pose.y) + 4);
+}
+
+function drawScale(g, view, T) {
+  const x = view.w - 16 - 10 * T.ppm, y = view.h - 14;
+  g.strokeStyle = "#cbd5e1";
+  g.lineWidth = 2;
+  g.beginPath();
+  g.moveTo(x, y);
+  g.lineTo(x + 10 * T.ppm, y);
+  g.stroke();
+  g.fillStyle = "#94a3b8";
+  g.font = "11px ui-sans-serif, system-ui, sans-serif";
+  g.textAlign = "center";
+  g.fillText("10 m", x + 5 * T.ppm, y - 5);
+}
+
+function drawView(view, t, pulse) {
+  if (!state.cam) moveCamera(0);
+  const g = view.canvas.getContext("2d");
+  g.setTransform(view.dpr, 0, 0, view.dpr, 0, 0);
+  g.clearRect(0, 0, view.w, view.h);
+  const T = transform(view);
+  drawGrid(g, view, T);
+  drawRoad(g, view, T);
+  if (t >= 0) drawTubes(g, view, T, t);
+  drawModes(g, T, t);
+  drawTracks(g, T, t);
+  const shared = view.arms.length > 1;
+  for (const arm of view.arms) {
+    const result = scene.arms[arm.id];
+    const color = shared ? arm.color : result.feasible ? GREEN : RED;
+    if (t >= 0) {
+      drawPath(g, T, result.path, color, !result.feasible, 2, 0.45);
+      const done = [...result.path.slice(0, Math.floor(t / 0.1) + 1), at(result.path, t)];
+      drawPath(g, T, done, color, !result.feasible, 4.5, 1);
+    }
+  }
+  const focal = focalPose(t);
+  const hit = t >= 0 && view.arms.some((a) => scene.arms[a.id].hits.includes(Math.round(t / 0.1)));
+  drawFocal(g, T, focal, hit);
+  if (t < 0) drawEgoStart(g, T, view.arms[0].id);
+  for (const arm of t < 0 ? [] : view.arms) {
+    const fill = shared ? arm.color : scene.arms[arm.id].feasible ? GREEN : RED;
+    drawCar(g, T, egoPose(arm.id, t), fill, "#f8fafc", shared ? 0.8 : 1);
+  }
+  const message = drawAlerts(g, view, T, t, pulse);
+  view.live.hidden = !message;
+  view.live.textContent = message;
+  drawScale(g, view, T);
+}
+
+// ---------------------------------------------------------------------------- page
+
+function badge(result, prefix = "") {
+  const label = result.feasible ? "FEASIBLE" : result.slack > 0 ? "INFEASIBLE" : "INFEASIBLE · LIMITS";
+  const badges = [el("span", {
+    className: "badge " + (result.feasible ? "ok" : "bad"), textContent: prefix + label,
+  })];
+  if (result.feasible && result.overlap) {
+    badges.push(el("span", { className: "badge bad", textContent: "HITS RECORDED TRACK" }));
+  }
+  return badges;
+}
+
+function metric(label, value, title = "") {
+  return el("div", { title }, el("dt", { textContent: label }), el("dd", { textContent: value }));
+}
+
+const meters = (v) => (v === null ? "—" : `${v.toFixed(1)} m`);
+const squareMeters = (v) => (v === null ? "—" : `${v.toFixed(0)} m²`);
+
+function fillPanel(view) {
+  view.badges.replaceChildren();
+  view.metrics.replaceChildren();
+  if (view.arms.length > 1) {
+    for (const arm of view.arms) {
+      const result = scene.arms[arm.id];
+      view.badges.append(...badge(result, `${arm.name}: `));
+      view.metrics.append(metric(arm.name, `half-width ${meters(result.half_d_w11)} at 6 s`));
+    }
+    return;
+  }
+  const result = scene.arms[view.arms[0].id];
+  view.badges.append(...badge(result));
+  view.metrics.append(
+    metric("Half-width at 6 s", meters(result.half_d_w11),
+      "Lateral half-size of the planner's box, including half of each car's width"),
+    metric("Blocked area / box", squareMeters(result.area),
+      "Mean (s, d) area of the planner's obstacle boxes, footprints included"),
+    metric("Max penetration", meters(result.slack),
+      "Deepest entry of the planned path into an active box (the planner's slack)"),
+  );
+}
+
+function buildPanels() {
+  const main = $("panels");
+  observer?.disconnect();
+  main.replaceChildren();
+  main.classList.toggle("overlay", state.overlay);
+  views = (state.overlay ? [ARMS] : ARMS.map((a) => [a])).map((arms) => {
+    const canvas = el("canvas");
+    const live = el("div", { className: "live", hidden: true });
+    const badges = el("div", { className: "badges" });
+    const metrics = el("dl", { className: "metrics" });
+    const title = arms.length > 1
+      ? el("h2", { textContent: "Overlay: all three tube sets" })
+      : el("h2", {}, el("span", { textContent: `${arms[0].role}: ` }), arms[0].name);
+    const subtitle = arms.length > 1
+      ? "Amber: ISO-P · blue: PN-T (Sugeno) · green: PN-T (No Weight). Dashed path: infeasible."
+      : arms[0].desc;
+    const head = el("div", { className: "head" },
+      el("div", {}, title, el("p", { textContent: subtitle })), badges);
+    const panel = el("section", { className: "panel" },
+      head, el("div", { className: "stage" }, canvas, live), metrics);
+    panel.style.setProperty("--accent", arms.length > 1 ? "#64748b" : arms[0].color);
+    main.append(panel);
+    const view = { arms, canvas, live, badges, metrics, w: 1, h: 1, dpr: 1,
+      scratch: document.createElement("canvas") };
+    attachCamera(view);
+    return view;
+  });
+  observer = new ResizeObserver(resize);
+  for (const view of views) {
+    observer.observe(view.canvas);
+    if (scene) fillPanel(view);
+  }
+  resize();
+}
+
+function resize() {
+  for (const view of views) {
+    view.dpr = window.devicePixelRatio || 1;
+    view.w = Math.max(1, view.canvas.clientWidth);
+    view.h = Math.max(1, view.canvas.clientHeight);
+    const width = Math.round(view.w * view.dpr), height = Math.round(view.h * view.dpr);
+    for (const canvas of [view.canvas, view.scratch]) {
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+      }
+    }
+  }
+}
+
+function showScenario(index) {
+  state.index = index;
+  scene = data.scenarios[index];
+  resetCamera();
+  state.hold = 0;
+  state.t = state.playing ? LEAD_IN : 2.0;
+  state.cam = null;
+  moveCamera(0);
+  for (const [i, pill] of [...$("pills").children].entries()) pill.setAttribute("aria-pressed", i === index);
+  const rule = scene.rule.charAt(0).toUpperCase() + scene.rule.slice(1);
+  $("why").textContent = `${rule}. val_dev row ${scene.row}, scenario ${scene.scenario_id}.`;
+  views.forEach(fillPanel);
+}
+
+function fillPage() {
+  $("pills").replaceChildren(...data.scenarios.map((s, i) => {
+    const pill = el("button", { className: "pill", type: "button" }, el("b", { textContent: i + 1 }), s.tag);
+    pill.addEventListener("click", () => showScenario(i));
+    return pill;
+  }));
+  const s = data.summary;
+  $("summary").replaceChildren(
+    `val_dev, n = ${fmt(s.n)}: PN-T (No Weight) finds a feasible plan where ISO-P does not in `,
+    el("strong", { textContent: fmt(s.only_none_feasible) }), " scenarios; the reverse in ",
+    el("strong", { textContent: fmt(s.only_iso_feasible) }), ".");
+  const list = (items) => el("ul", {}, ...items.map((text) => el("li", { textContent: text })));
+  const arms = (f) => ARMS.map((a) => `${a.name} ${f(s.arms[a.id])}`).join(", ");
+  $("about").replaceChildren(
+    el("h3", { textContent: "Reading the panels" }),
+    list([
+      "All three panels share one prediction, reference line and planner; only the tubes differ.",
+      "Tubes are the planner's obstacle boxes without the ego's half footprint: a tube touching the ego car is a collision for the planner.",
+      "Bright: the tube active now (0.5 s window). Faint: the envelope of the windows still to come.",
+      "The planner avoids only the focal agent and plans once at t = 0 (open loop) along a straight reference.",
+    ]),
+    el("h3", { textContent: "This is not a safety claim" }),
+    list([
+      `Feasible rate on val_dev: ${arms((a) => a.feasible_rate.toFixed(3))}.`,
+      `Feasible plans that hit the recorded track: ${arms((a) => fmt(a.feasible_hits))}.`,
+      `Coverage, each of its own event: ${arms((a) => a.coverage.toFixed(3))}.`,
+    ]),
+    el("h3", { textContent: "How the scenarios were chosen" }),
+    list(data.scenarios.map((sc) => `${sc.tag}: ${sc.rule} (row ${sc.row}).`)),
+    el("h3", { textContent: "Source" }),
+    list([
+      `${data.meta.model}, checkpoint ${data.meta.checkpoint_sha256}, α = ${data.meta.alpha}; exported ${data.meta.generated}.`,
+      data.meta.data_license,
+    ]),
+  );
+}
+
+function updateClock() {
+  const t = state.t;
+  $("scrub").value = t.toFixed(2);
+  $("clock").textContent = `t = ${t >= 0 ? "+" : "−"}${Math.abs(t).toFixed(1)} s · ${t < 0 ? "history" : "plan"}`;
+  $("icon-play").style.display = state.playing ? "none" : "";
+  $("icon-pause").style.display = state.playing ? "" : "none";
+}
+
+function step(now, last) {
+  const elapsed = Math.min((now - last) / 1000, 0.05);
+  if (state.playing) {
+    if (state.t < T_MAX) {
+      state.t = Math.min(T_MAX, state.t + elapsed * state.speed);
+    } else if ((state.hold += elapsed) > 1.5) {
+      state.hold = 0;
+      state.t = LEAD_IN;
+    }
+  }
+  updateClock();
+  moveCamera(elapsed);
+  const pulse = 0.5 + 0.5 * Math.sin(now / 170);
+  for (const view of views) drawView(view, state.t, pulse);
+  requestAnimationFrame((next) => step(next, now));
+}
+
+function wireControls() {
+  const play = () => {
+    state.playing = !state.playing;
+    if (state.playing && state.t >= T_MAX) state.t = LEAD_IN;
+    state.hold = 0;
+  };
+  $("play").addEventListener("click", play);
+  $("speeds").replaceChildren(...[0.5, 1, 2].map((speed) => {
+    const button = el("button", { type: "button", textContent: `${speed}×` });
+    button.setAttribute("aria-pressed", speed === state.speed);
+    button.addEventListener("click", () => {
+      state.speed = speed;
+      for (const b of $("speeds").children) b.setAttribute("aria-pressed", b === button);
+    });
+    return button;
+  }));
+  $("scrub").addEventListener("input", (event) => {
+    state.playing = false;
+    state.t = Math.max(T_MIN, Math.min(T_MAX, Number(event.target.value)));
+    state.cam = null; // scrubbing jumps; only playback eases the camera
+  });
+  $("t-modes").addEventListener("change", (e) => { state.modes = e.target.checked; });
+  $("t-follow").addEventListener("change", (e) => { state.follow = e.target.checked; resetCamera(); });
+  $("t-map").addEventListener("change", (e) => { state.map = e.target.checked; });
+  for (const [id, envelope] of [["t-envelope", true], ["t-window", false]]) {
+    $(id).addEventListener("click", () => {
+      state.envelope = envelope;
+      $("t-envelope").setAttribute("aria-pressed", envelope);
+      $("t-window").setAttribute("aria-pressed", !envelope);
+    });
+  }
+  $("t-overlay").addEventListener("change", (e) => {
+    state.overlay = e.target.checked;
+    buildPanels();
+  });
+  $("reset").addEventListener("click", resetCamera);
+  document.addEventListener("keydown", (event) => {
+    // Focused buttons, checkboxes and the scrubber handle space and arrows themselves.
+    const native = event.target.closest?.("button, input, summary");
+    if (native && (event.code === "Space" || event.code.startsWith("Arrow"))) return;
+    if (event.code === "Space") {
+      event.preventDefault();
+      play();
+    } else if (event.code === "ArrowLeft" || event.code === "ArrowRight") {
+      state.playing = false;
+      state.cam = null;
+      const delta = event.code === "ArrowLeft" ? -0.1 : 0.1;
+      state.t = Math.max(T_MIN, Math.min(T_MAX, Math.round((state.t + delta) * 10) / 10));
+    } else if (/^[1-9]$/.test(event.key) && data.scenarios[Number(event.key) - 1]) {
+      showScenario(Number(event.key) - 1);
+    }
+  });
+}
+
+function start(loaded) {
+  data = loaded;
+  state.playing = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  buildPanels();
+  fillPage();
+  wireControls();
+  showScenario(0);
+  requestAnimationFrame((now) => step(now, now));
+}
+
+function showMissing() {
+  $("panels").replaceChildren(el("div", { className: "missing" },
+    el("p", { textContent: "No demo data yet. From the repository root, run" }),
+    el("p", {}, el("code", { textContent: "python scripts/export_demo_json.py" })),
+    el("p", { textContent: "then reload this page." })));
+  document.querySelector(".controls").hidden = true;
+}
+
+const inline = JSON.parse($("demo-data").textContent);
+if (inline) {
+  start(inline);
+} else {
+  fetch("demo_data.json")
+    .then((response) => (response.ok ? response.json() : Promise.reject(response.status)))
+    .then(start)
+    .catch(showMissing);
+}
+</script>
+</body>
+</html>

@@ -24,6 +24,15 @@ holds the whole future.
 (p50) and 78 ms (p99) on the RTX 4060, without perception. Latency was measured on `val_dev`
 with the `PN-T-sugeno` boxes.
 
+## Interactive demo
+
+[`docs/demo/`](docs/demo/) replays selected `val_dev` scenarios with the three tube sets side
+by side: pan, zoom, scrub and overlay. `python scripts/export_demo_json.py` picks the
+scenarios by fixed rules, replans them, checks them against the planner study and embeds the
+data, so `docs/demo/index.html` also works offline. With GitHub Pages serving the `/docs`
+folder it is at <https://mohsenbizhani.github.io/safe-frenet-cp/demo/>. The scenario data
+is derived from Argoverse 2 and licensed CC BY-NC-SA 4.0.
+
 ## Preregistered results
 
 The protocol was [locked](docs/preregistration.md) before the final evaluation on `val_final`.
