@@ -299,6 +299,75 @@ def holm(p_values: dict[str, float]) -> dict[str, float]:
     return adjusted
 
 
+def paired_safety(feasible_a, overlap_a, feasible_b, overlap_b) -> dict:
+    """True overlap of two arms on the scenarios where both plans are feasible.
+
+    Comparing each arm's own feasible-only rate is confounded, because each arm
+    drops a different set of scenarios. ``only_a`` / ``only_b`` count the
+    discordant pairs of the exact McNemar test.
+    """
+    common = np.asarray(feasible_a, dtype=bool) & np.asarray(feasible_b, dtype=bool)
+    a = np.asarray(overlap_a, dtype=bool)[common]
+    b = np.asarray(overlap_b, dtype=bool)[common]
+    test = mcnemar_exact(a, b)
+    return {
+        "n_common_feasible": int(common.sum()),
+        "overlaps_a": int(a.sum()),
+        "overlaps_b": int(b.sum()),
+        "rate_a": float(a.mean()) if a.size else None,
+        "rate_b": float(b.mean()) if b.size else None,
+        "only_a": test["b_new_only"],
+        "only_b": test["c_old_only"],
+        "p_value": test["p_value"],
+    }
+
+
+def executed_safety(feasible, overlap) -> dict:
+    """Overlap counts of one arm, with the share of scenarios that are feasible and overlap."""
+    feasible, overlap = np.asarray(feasible, dtype=bool), np.asarray(overlap, dtype=bool)
+    n_feasible, n_overlap = int(feasible.sum()), int((feasible & overlap).sum())
+    return {
+        "n": int(feasible.size),
+        "n_feasible": n_feasible,
+        "overlaps_among_feasible": n_overlap,
+        "feasible_only_rate": n_overlap / n_feasible if n_feasible else None,
+        # Assumes that an infeasible plan is replaced by a safe fallback, which is not shown.
+        "feasible_and_overlap_rate": n_overlap / max(feasible.size, 1),
+    }
+
+
+def planner_hypotheses(
+    delta_feasible, p_value, overlap_delta, overlap_upper, half_d_timewise, half_d_persistent
+) -> dict:
+    """H4 to H6 (requirements.md) from the primary comparison; None where undefined."""
+    ratio = (
+        half_d_timewise / half_d_persistent
+        if half_d_timewise is not None and half_d_persistent
+        else None
+    )
+    h4 = delta_feasible >= 0.05 and p_value < 0.01
+    h5 = overlap_upper <= 0.005
+    return {
+        "H4": {
+            "delta_feasible_rate": delta_feasible,
+            "p_value": p_value,
+            "must": bool(h4),
+            "goal": bool(h4 and delta_feasible >= 0.10),
+        },
+        "H5": {
+            "overlap_delta": overlap_delta,
+            "overlap_delta_upper95": overlap_upper,
+            "must": bool(h5),
+            "goal": bool(h5 and overlap_delta <= 0.0),
+        },
+        "H6": {
+            "half_d_window11_ratio_pn_t_over_pn_p": ratio,
+            "must": None if ratio is None else bool(ratio <= 1.0 + 1e-9),
+            "goal": None if ratio is None else bool(ratio <= 0.9),
+        },
+    }
+
+
 def g1_decision(delta_feasible, p_value, overlap_upper, coverage_upper) -> str:
     """Gate G1 (requirements.md): PASS, BORDERLINE (user decides) or FAIL."""
     rest = p_value < 0.01 and overlap_upper <= 0.005 and coverage_upper >= 0.90
