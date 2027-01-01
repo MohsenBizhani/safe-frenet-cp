@@ -56,6 +56,9 @@ CACHE_FIELDS = (
     "ego_valid",
 )
 SPEED_BINS = (0.0, 2.0, 8.0, 15.0, np.inf)
+# From the baseline to the primary arm, one change per step (design.md §4.1): the
+# timewise operator, then oriented sets, then calibration in the planner's frame.
+CHAIN = ("ISO-P", "ISO-T", "SR-T", "PN-T")
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -401,6 +404,23 @@ def summarize(args, data, scored, quantiles, results, labels, calib_weights) -> 
         "delta_feasible_rate": float(feasible_new.mean() - feasible_none.mean()),
         **study.mcnemar_exact(feasible_new, feasible_none),
     }
+    steps = []
+    for before, after in itertools.pairwise(CHAIN):
+        old_label = f"{before}-sugeno@{study.PRIMARY_ALPHA}"
+        new_label = f"{after}-sugeno@{study.PRIMARY_ALPHA}"
+        new, old = outcome(new_label, "feasible"), outcome(old_label, "feasible")
+        new_overlap, old_overlap = outcome(new_label, "overlap"), outcome(old_label, "overlap")
+        steps.append(
+            {
+                "comparison": f"{new_label} vs {old_label}",
+                "delta_feasible_rate": float(new.mean() - old.mean()),
+                **study.mcnemar_exact(new, old),
+                "delta_true_overlap_rate": float(new_overlap.mean() - old_overlap.mean()),
+                "overlap_delta_upper95": study.paired_bootstrap_upper(
+                    new_overlap, old_overlap, args.bootstrap
+                ),
+            }
+        )
     persistent = f"PN-P-sugeno@{study.PRIMARY_ALPHA}"
     hypotheses = study.planner_hypotheses(
         delta,
@@ -427,6 +447,7 @@ def summarize(args, data, scored, quantiles, results, labels, calib_weights) -> 
         },
         "hypotheses": hypotheses,
         "safety": safety,
+        "steps": steps,
         "exploratory_sugeno_weighting": weighting,
         "exploratory_feasibility_vs_baseline": {
             label: {
@@ -449,13 +470,18 @@ def _verdict(value) -> str:
     return "n/a" if value is None else ("met" if value else "not met")
 
 
+def _p_text(p: float) -> str:
+    """Large n underflows p to 0.0, which must not be printed as a p-value."""
+    return "< 1e-300" if p < 1e-300 else f"= {p:.3g}"
+
+
 def _hypothesis_lines(hypotheses: dict) -> list[str]:
     h4, h5, h6 = hypotheses["H4"], hypotheses["H5"], hypotheses["H6"]
     return [
         (
             f"- H4 (Δ feasible ≥ +5 pp, McNemar p < 0.01; goal ≥ +10 pp): "
             f"must {_verdict(h4['must'])}, goal {_verdict(h4['goal'])} "
-            f"(Δ {100 * h4['delta_feasible_rate']:+.2f} pp, p = {h4['p_value']:.3g})"
+            f"(Δ {100 * h4['delta_feasible_rate']:+.2f} pp, p {_p_text(h4['p_value'])})"
         ),
         (
             f"- H5 (overlap non-inferiority, +0.5 pp margin; goal Δ ≤ 0): "
@@ -491,7 +517,7 @@ def _safety_lines(safety: dict) -> list[str]:
     for name, pair in safety["paired_common_feasible"].items():
         lines.append(
             f"| {name} | {pair['n_common_feasible']} | {pair['overlaps_a']} / {pair['overlaps_b']} | "
-            f"{pair['only_a']} / {pair['only_b']} | {pair['p_value']:.3g} |"
+            f"{pair['only_a']} / {pair['only_b']} | {_p_text(pair['p_value']).lstrip('= ')} |"
         )
     return lines
 
@@ -502,6 +528,20 @@ def _weighting_line(test: dict) -> str:
         f"({test['b_new_only']} / {test['c_old_only']} discordant, "
         f"exact McNemar log10 p = {test['log10_p_value']:.1f})"
     )
+
+
+def _step_lines(steps: list) -> list[str]:
+    lines = [
+        "| comparison | Δ feasible | McNemar log10 p | Δ true overlap | upper 95% bound |",
+        "|---|---|---|---|---|",
+    ]
+    for step in steps:
+        lines.append(
+            f"| {step['comparison']} | {100 * step['delta_feasible_rate']:+.2f} pp | "
+            f"{step['log10_p_value']:.1f} | {100 * step['delta_true_overlap_rate']:+.2f} pp | "
+            f"{100 * step['overlap_delta_upper95']:+.2f} pp |"
+        )
+    return lines
 
 
 def markdown_report(report: dict) -> str:
@@ -535,6 +575,10 @@ def markdown_report(report: dict) -> str:
         "## Hypotheses H4–H6 (evaluated on this split)",
         "",
         *_hypothesis_lines(report["hypotheses"]),
+        "",
+        "## From ISO-P to PN-T, one change per step",
+        "",
+        *_step_lines(report["steps"]),
         "",
         "## Safety decomposition (exploratory)",
         "",

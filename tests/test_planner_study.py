@@ -253,6 +253,12 @@ def test_paired_and_executed_safety():
     assert empty["n_common_feasible"] == 0 and empty["rate_a"] is None and empty["p_value"] == 1.0
 
 
+def test_p_values_never_print_as_zero():
+    assert planner_cp_study._p_text(0.0) == "< 1e-300"
+    assert planner_cp_study._p_text(0.25) == "= 0.25"
+    assert planner_cp_study._p_text(1.03e-25) == "= 1.03e-25"
+
+
 def test_planner_hypotheses():
     h = study.planner_hypotheses(0.09, 1e-9, -0.01, -0.008, 4.9, 5.5)
     assert h["H4"]["must"] and not h["H4"]["goal"]
@@ -365,6 +371,7 @@ def test_study_end_to_end_with_resume(setup, capsys):
         "Hypotheses H4",
         "Safety decomposition",
         "Sugeno weighting",
+        "one change per step",
     ):
         assert section in text
     weighting = report["exploratory_sugeno_weighting"]
@@ -372,6 +379,16 @@ def test_study_end_to_end_with_resume(setup, capsys):
         primary["feasible_rate_new"] - report["arms"]["PN-T-none@0.1"]["planner"]["feasible_rate"]
     )
     assert report["calib_cache_manifest_sha256"] != report["eval_cache_manifest_sha256"]
+    # The steps lead from the baseline to the primary arm, so their gains add up.
+    steps = report["steps"]
+    assert [x["comparison"].split("@")[0] for x in steps] == [
+        "ISO-T-sugeno",
+        "SR-T-sugeno",
+        "PN-T-sugeno",
+    ]
+    assert sum(x["delta_feasible_rate"] for x in steps) == pytest.approx(
+        primary["delta_feasible_rate"]
+    )
     assert set(report["hypotheses"]) == {"H4", "H5", "H6"}
     assert report["hypotheses"]["H4"]["delta_feasible_rate"] == primary["delta_feasible_rate"]
     safety = report["safety"]
