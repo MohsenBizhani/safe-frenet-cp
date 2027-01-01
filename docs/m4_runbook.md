@@ -7,7 +7,7 @@ project's virtual environment active. Every command is one line. Start with:
 git pull origin feat/hivt-lite-map
 ```
 
-## 1. Dry runs on `val_dev` (CPU, about 10 minutes)
+## 1. Dry runs on `val_dev` (CPU, a few minutes)
 
 These run the analysis code that `val_final` will use, so a problem shows up before the
 lock. They read the predictions exported for M1 and M3b.
