@@ -201,6 +201,8 @@ calibration split is reported alongside for continuity.
   - Feasibility: exact McNemar test on paired outcomes.
   - Safety: `true_overlap_rate` difference, with a paired-bootstrap (10,000) one-sided 95%
     upper bound that must be ≤ +0.5 pp.
+- **Second confirmatory test (H7, added before `val_final`):** PN-T-sugeno vs SR-T-sugeno,
+  in the order fixed by `docs/preregistration.md` §5.
 - **Everything else** is exploratory, with Holm-adjusted p-values.
 - **Curves.** `feasible_rate` and blocked area against empirical coverage across the three
   α values, per geometry.

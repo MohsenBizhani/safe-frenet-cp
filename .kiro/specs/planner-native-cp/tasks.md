@@ -1,7 +1,8 @@
 # Tasks: planner-native conformal tubes + HiVT-Lite-Map
 
 Status: **M0–M3a and the M3b planner study done. G0, G1, G2a and G3a passed; G2b not met.
-M4: the preregistration is drafted and latency is measured; locking is pending.** M0–M1 are merged (`bfca94e`); M2 onwards is on `feat/hivt-lite-map`
+M4: the preregistration is locked (code commit `bdafd11`); the single `val_final` run is
+next.** M0–M1 are merged (`bfca94e`); M2 onwards is on `feat/hivt-lite-map`
 (PR #9).
 PRs follow milestone boundaries.
 
@@ -211,16 +212,16 @@ Commands: `docs/m2b_runbook.md` §1. The results were reported after M2b had run
   - Latency (R5.4) done: batch 1, float32, RTX 4060, 1,000 calls. Total p50 / p95 / p99:
     HiVT-Lite-Map 38.2 / 54.2 / 78.4 ms (forward 29.8 ms p50, plan 4.2 ms p50 and 42.3 ms
     p99); HiVT-Lite 8.0 / 20.0 / 43.0 ms.
-- [ ] 5.2 Write and commit `docs/preregistration.md` (checkpoint hashes, commit, config
+- [x] 5.2 Write and commit `docs/preregistration.md` (checkpoint hashes, commit, config
   hashes, primary endpoint, margins, thresholds).
-  **Draft written, not locked** (no JSON block). Scripts: `scripts/eval_accuracy.py`
-  (accuracy with bootstrap CIs), `scripts/prereg_values.py` (locked values and commands);
-  the lock now also checks the code commit. `val_dev` accuracy dry run: HiVT-Lite-Map
-  minFDE6 1.6225 [1.5879, 1.6578], brier 2.1609 [2.1263, 2.1968]; HiVT-Lite 2.2347, 2.8773.
-  Remaining: H7 (decision 11), the HiVT-Lite planner report for the last blanks, the locked
-  values.
+  **Locked** with H7 (decision 11). Scripts: `scripts/eval_accuracy.py` (accuracy with
+  bootstrap CIs), `scripts/prereg_values.py` (locked values and commands); the lock now also
+  checks the code commit. `val_dev` accuracy dry run: HiVT-Lite-Map minFDE6 1.6225
+  [1.5879, 1.6578], brier 2.1609 [2.1263, 2.1968]; HiVT-Lite 2.2347, 2.8773. `val_dev`
+  steps ISO-P → ISO-T → SR-T → PN-T: map model +2.88 / +3.24 / +3.35 pp, HiVT-Lite
+  +4.20 / +1.89 / +4.86 pp.
 - [ ] 5.3 Single `val_final` run of the study for HiVT-Lite and HiVT-Lite-Map; accuracy
-  metrics with bootstrap CIs; H1–H6 marked met or not met; disclosures (design.md §9).
+  metrics with bootstrap CIs; H1–H7 marked met or not met; disclosures (design.md §9).
 - [ ] 5.4 (Optional) AV2 test-server export, accuracy only.
 
 ## Optional

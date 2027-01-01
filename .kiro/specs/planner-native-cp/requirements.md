@@ -225,3 +225,4 @@ q = 2.1552, coverage 0.902; planner `feasible_rate` 0.974 (no CP) vs 0.746 (Suge
 | H4 | Δ`feasible_rate`, PN-T vs ISO-P at α = 0.1 (each predictor) | — | ≥ +5 pp | ≥ +10 pp |
 | H5 | `true_overlap_rate` non-inferiority (R9.3) | — | pass | pass with Δ ≤ 0 |
 | H6 | Mean `half_d` at window 11, PN-T / PN-P | — | ≤ 1.0 (sanity check: T boxes lie inside P boxes, but only boxes that reach the ego are averaged) | ≤ 0.9 |
+| H7 | Δ`feasible_rate`, PN-T vs SR-T at α = 0.1, with the preregistration's overlap and coverage conditions (each predictor; added after M3b, before `val_final`) | — | ≥ +2 pp | — |

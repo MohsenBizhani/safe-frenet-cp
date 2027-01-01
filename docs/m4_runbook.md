@@ -69,7 +69,12 @@ order, outside the 14:00–16:00 outage if possible (each command resumes if int
 ```powershell
 git pull origin feat/hivt-lite-map
 cmake --build cpp/planner/build --config Release
+git status --short --untracked-files=no
+Test-Path runs/val_final_access.jsonl
 ```
+
+The third command must print nothing and the fourth `False`. If a command is refused or
+fails, stop and send the message; do not change code.
 
 Send back both `report.md` files from `runs/m4_map_focal` and `runs/m4_hivt_lite`,
 `runs/m4_accuracy/accuracy_val_final.md` and `runs/val_final_access.jsonl`.

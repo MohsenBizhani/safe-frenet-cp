@@ -1,14 +1,16 @@
 # Preregistration: final evaluation on `val_final`
 
-**Status: draft; H7 awaits approval.** `val_final` stays locked: this file has no JSON block yet,
-and the scripts refuse `val_final` until a committed version has one (section 12).
+**Status: locked.** The scripts open `val_final` only for the checkpoints and analyses pinned
+in section 12. Any later change to this file is an amendment and must say so.
 
 ## 1. Claim under test
 
 At the same nominal coverage (90%), planner-native timewise conformal tubes
 (PN-T-sugeno) give the Frenet planner a feasible plan in more scenarios than the existing
 Sugeno-CP discs (ISO-P-sugeno), without more overlap with the focal agent's recorded track
-than a margin of 0.5 percentage points (pp).
+than a margin of 0.5 percentage points (pp). A second claim (H7, section 5) is that
+calibrating the planner's own boxes, rather than calibrating per step and then boxing, gains
+at least 2 pp of feasibility.
 
 ## 2. Data
 
@@ -41,6 +43,8 @@ HiVT-Lite-Map is primary because HiVT-Lite's checkpoint was selected on data tha
 - **Conformal quantile:** per arm, the ⌈(n + 1)(1 − α)⌉-th smallest calibration score.
   Primary α = 0.1; α = 0.05 and 0.2 are also reported.
 - **Sugeno weighting:** the hand-set consequents in the code.
+- **Scale axes (SR and PN):** HiVT-Lite-Map predicts them. HiVT-Lite has none, so its sets
+  are aligned with the focal agent's x and y axes at t = 49.
 - **Ego reference:** a straight line along the AV's heading at t = 49.
 - **Planner:** default `PlannerConfig` (6 s horizon, 0.1 s step, 64 initial candidates, 500
   annealing iterations, seed 42).
@@ -68,7 +72,7 @@ With about 12,500 scenarios McNemar rejects even small differences, so the 5 pp 
 is the binding part of condition 1. The study report prints PASS when all three hold;
 BORDERLINE and FAIL count as not passed.
 
-**Planner-frame step (H7, proposed).** PN-T-sugeno against SR-T-sugeno at α = 0.1. SR-T has
+**Planner-frame step (H7).** PN-T-sugeno against SR-T-sugeno at α = 0.1. SR-T has
 the same timewise, oriented sets, but calibrates them per step outside the planner's frame
 and then boxes them. This comparison isolates the planner-native score (C1). A predictor
 passes H7 if the feasible rate rises by at least 2 pp with McNemar p < 0.01, condition 2
@@ -92,7 +96,7 @@ Each is reported as met or not met on `val_final`.
 | H4 | feasible rate, PN-T minus ISO-P (each predictor) | ≥ +5 pp and McNemar p < 0.01 | ≥ +10 pp |
 | H5 | overlap non-inferiority (condition 2, each predictor) | pass | pass with difference ≤ 0 |
 | H6 | mean `half_d` in window 11 (5.5 to 6 s), PN-T / PN-P (each predictor) | ≤ 1.0 | ≤ 0.9 |
-| H7 (proposed) | feasible rate, PN-T minus SR-T (each predictor, section 5) | ≥ +2 pp and McNemar p < 0.01, with conditions 2 and 3 (section 5) | none |
+| H7 | feasible rate, PN-T minus SR-T (each predictor, section 5) | ≥ +2 pp and McNemar p < 0.01, with conditions 2 and 3 (section 5) | none |
 
 H1–H3 are decided on the point estimate and reported with a 95% bootstrap interval. No claim
 depends on them; HiVT-Lite-Map misses all three on `val_dev` (H1 by only 0.011, with 2.15
@@ -130,17 +134,18 @@ strictly implied.
 | | HiVT-Lite-Map | HiVT-Lite |
 |---|---|---|
 | Feasible, PN-T-sugeno / ISO-P-sugeno | 0.8854 / 0.7907 (+9.47 pp) | 0.8518 / 0.7423 (+10.95 pp) |
-| Feasible, ISO-T / SR-T sugeno | 0.8195 / 0.8519 (PN-T +3.35 pp over SR-T) | to be filled |
+| Feasible, steps ISO-P → ISO-T → SR-T → PN-T | +2.88 / +3.24 / +3.35 pp | +4.20 / +1.89 / +4.86 pp |
+| True overlap, PN-T minus SR-T (upper 95% bound) | −0.37 pp (not computed) | −0.30 pp (−0.20 pp) |
 | True overlap, PN-T-sugeno / ISO-P-sugeno | 0.0162 / 0.0258 | 0.0203 / 0.0282 |
 | Upper bound of the overlap difference | −0.81 pp | −0.64 pp |
 | PN-T-sugeno coverage [95% CI] | 0.9017 [0.8963, 0.9069] | 0.9022 [0.8969, 0.9074] |
 | Feasible, PN-T-none | 0.8916 | 0.8570 |
-| `no_cp` feasible / true overlap | 0.9692 / 0.0164 | to be filled |
+| `no_cp` feasible / true overlap | 0.9692 / 0.0164 | not copied |
 | minFDE6 / brier-minFDE6 | 1.6225 / 2.1609 | 2.2347 / 2.8773 |
 | MR6 / minADE6 / minADE6-AV2 | 0.2299 / 0.7730 / 0.8455 | 0.3321 / 0.9662 / 1.0525 |
-| H6 ratio | 0.939 | to be filled |
+| H6 ratio | 0.939 | not copied |
 
-The blanks come from the HiVT-Lite `val_dev` planner report (`docs/m4_runbook.md` §1).
+The "not copied" values are in `runs/m1_hivt_lite/report.md`; no decision rule uses them.
 
 ## 10. Disclosures
 
@@ -169,19 +174,21 @@ The blanks come from the HiVT-Lite `val_dev` planner report (`docs/m4_runbook.md
     every step some mode's box holds the truth), which is what the planner needs.
     ISO-P-sugeno covers the stronger persistent event (one mode holds the whole future).
     The comparison measures the gain from calibrating the planner's event in the planner's
-    coordinates; the ISO-T arms separate the two parts.
+    coordinates; the steps in section 8 separate the parts.
 11. Most true overlaps come from plans the planner marks infeasible. On `val_dev` with
     HiVT-Lite-Map these account for all but 4 of about 200 overlaps with PN-T tubes, and all
     but 1 of about 320 with ISO-P. Condition 2 therefore mostly compares trajectories that a
     system would replace with a fallback. Over all scenarios overlap was about the same with
     PN-T tubes as with no tubes (0.0162 and 0.0164); where both plans were feasible it was 4
     scenarios against 88.
+12. H7 was added, and its 2 pp floor chosen, after the `val_dev` results were seen. Before
+    any result, design.md §4.1 had named PN against SR as the comparison that isolates C1.
 
 ## 11. Running `val_final`
 
-1. Freeze the code and run `scripts/prereg_values.py` (`docs/m4_runbook.md` §4). Its JSON
-   block goes into section 12, and this file is committed. The lock then refuses if any file
-   under `src/`, `scripts/`, `cpp/` or `splits/` differs from `code_commit`.
+1. Section 12 pins the code commit, the checkpoints and the analysis configs. The lock
+   refuses if any file under `src/`, `scripts/`, `cpp/` or `splits/` differs from
+   `code_commit`.
 2. Rebuild the C++ planner from that commit. The lock does not hash the binary.
 3. Run these commands once, in this order, from the repository root:
 
@@ -200,5 +207,29 @@ python scripts/eval_accuracy.py --checkpoint runs/m2b_map_focal/final.pt --basel
 
 ## 12. Locked values
 
-To be filled with the output of `scripts/prereg_values.py`: the code commit, both checkpoint
-SHA-256 values, the three analysis config hashes and the cache manifest hashes.
+Output of `scripts/prereg_values.py` on the user's machine. The three analysis config hashes,
+recomputed from `code_commit` and the checkpoint SHA-256 values, are identical.
+
+```json
+{
+  "code_commit": "bdafd115fcf86e9df6d215362859752b6dbbda4e",
+  "checkpoint_sha256": [
+    "191fa2448ba76b90e05eabe9010ea3e8fddf8a3fb9e06cdaaf028d36b0d4a716",
+    "2c242d9193711b6ffbe9a600d7cde19fef81118f24a4113afbab73abede98dfd"
+  ],
+  "analysis_config_sha256": [
+    "6b53d92858e9b2ad7898a4c4b3b8fe7bec4f2c3cbf6be72ff3a00c7dfd9f4d71",
+    "f361bb805345fae1f0be25975bfa7e8205acef2c53e2a20149e4a04146878ce5",
+    "57e39c05a05f1ad68f7626a27bf6afe7ff9d928186a2a1d02a368ba0688da7eb"
+  ],
+  "analyses": [
+    "planner_cp_study map",
+    "planner_cp_study hivt_lite",
+    "eval_accuracy"
+  ],
+  "cache_manifest_sha256": {
+    "train_calibration": "463c1b53d0830ab8e0ad8823b2d071312728590e6719bb891333bb1c7608bab0",
+    "val_final": "fc5ad317ebb8a58eb85beb353fcaddf41e8433f87f4afe53a87c1cfbbb842d7a"
+  }
+}
+```
