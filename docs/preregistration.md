@@ -1,6 +1,6 @@
 # Preregistration: final evaluation on `val_final`
 
-**Status: draft for review.** `val_final` stays locked: this file has no JSON block yet,
+**Status: draft; H7 awaits approval.** `val_final` stays locked: this file has no JSON block yet,
 and the scripts refuse `val_final` until a committed version has one (section 12).
 
 ## 1. Claim under test
@@ -20,9 +20,9 @@ than a margin of 0.5 percentage points (pp).
 
 **E:** the AV track exists at t = 49, the focal agent is not the AV, and at least one future
 step is valid. `val_final` is a 50% hash split of `dataset/val` (seed 1001). Since the split
-was made, it has only been preprocessed into the cache. The lock logs every granted access
-to `runs/val_final_access.jsonl`, which should not exist before the first run. Disclosures 1
-and 2 cover the time before the split.
+was made, the study scripts have had no access to it beyond preprocessing it into the
+cache. The lock logs every granted access to `runs/val_final_access.jsonl`, which should not
+exist before the first run. Disclosures 1 and 2 cover use outside these scripts.
 
 ## 3. Predictors
 
@@ -65,11 +65,20 @@ predictor **passes** if all three hold:
    is at least 0.90.
 
 With about 12,500 scenarios McNemar rejects even small differences, so the 5 pp effect size
-is the binding part of condition 1.
+is the binding part of condition 1. The study report prints PASS when all three hold;
+BORDERLINE and FAIL count as not passed.
 
-**Order (fixed sequence):** HiVT-Lite-Map is tested first. HiVT-Lite counts as a
-confirmatory replication only if HiVT-Lite-Map passes; otherwise its result is reported as
-exploratory. No further multiplicity correction is applied.
+**Planner-frame step (H7, proposed).** PN-T-sugeno against SR-T-sugeno at α = 0.1. SR-T has
+the same timewise, oriented sets, but calibrates them per step outside the planner's frame
+and then boxes them. This comparison isolates the planner-native score (C1). A predictor
+passes H7 if the feasible rate rises by at least 2 pp with McNemar p < 0.01, condition 2
+holds with SR-T-sugeno as the baseline, and condition 3 holds. The report's step table gives
+these numbers. The 2 pp floor is gate G1's borderline limit, chosen after seeing `val_dev`.
+
+**Order (fixed sequence):** (1) primary comparison, HiVT-Lite-Map; (2) primary comparison,
+HiVT-Lite; (3) H7, HiVT-Lite-Map; (4) H7, HiVT-Lite. A test is confirmatory only if all
+tests before it passed; from the first failure on, results are exploratory. No further
+multiplicity correction is applied.
 
 ## 6. Hypotheses
 
@@ -83,11 +92,13 @@ Each is reported as met or not met on `val_final`.
 | H4 | feasible rate, PN-T minus ISO-P (each predictor) | ≥ +5 pp and McNemar p < 0.01 | ≥ +10 pp |
 | H5 | overlap non-inferiority (condition 2, each predictor) | pass | pass with difference ≤ 0 |
 | H6 | mean `half_d` in window 11 (5.5 to 6 s), PN-T / PN-P (each predictor) | ≤ 1.0 | ≤ 0.9 |
+| H7 (proposed) | feasible rate, PN-T minus SR-T (each predictor, section 5) | ≥ +2 pp and McNemar p < 0.01, with conditions 2 and 3 (section 5) | none |
 
 H1–H3 are decided on the point estimate and reported with a 95% bootstrap interval. No claim
-depends on them; HiVT-Lite-Map misses all three on `val_dev`. H6 is a sanity check. Each
-PN-T box lies inside the matching PN-P box, but the mean covers only boxes that reach the
-ego's lateral range, so H6 is not strictly implied.
+depends on them; HiVT-Lite-Map misses all three on `val_dev` (H1 by only 0.011, with 2.15
+inside its 95% interval). H6 is a sanity check. Each PN-T box lies inside the matching PN-P
+box, but the mean covers only boxes that reach the ego's lateral range, so H6 is not
+strictly implied.
 
 ## 7. Metric definitions
 
@@ -107,6 +118,8 @@ ego's lateral range, so H6 is not strictly implied.
 - All other arms and α values, and `no_cp`. McNemar p-values of the other α = 0.1 arms
   against ISO-P-sugeno are Holm-adjusted.
 - Sugeno weighting: PN-T-sugeno against PN-T-none (paired McNemar on feasibility).
+- Step by step from ISO-P to PN-T: timewise operator (ISO-T), oriented sets (SR-T), planner
+  frame (PN-T), each paired with the step before. The last step is H7.
 - Safety decomposition: overlaps among feasible plans, and paired overlap on the scenarios
   where both plans are feasible, against ISO-P-sugeno, `no_cp` and PN-T-none.
 - Conditional coverage by speed bin, agent type and Sugeno-weight tercile.
@@ -117,28 +130,32 @@ ego's lateral range, so H6 is not strictly implied.
 | | HiVT-Lite-Map | HiVT-Lite |
 |---|---|---|
 | Feasible, PN-T-sugeno / ISO-P-sugeno | 0.8854 / 0.7907 (+9.47 pp) | 0.8518 / 0.7423 (+10.95 pp) |
+| Feasible, ISO-T / SR-T sugeno | 0.8195 / 0.8519 (PN-T +3.35 pp over SR-T) | to be filled |
 | True overlap, PN-T-sugeno / ISO-P-sugeno | 0.0162 / 0.0258 | 0.0203 / 0.0282 |
 | Upper bound of the overlap difference | −0.81 pp | −0.64 pp |
 | PN-T-sugeno coverage [95% CI] | 0.9017 [0.8963, 0.9069] | 0.9022 [0.8969, 0.9074] |
 | Feasible, PN-T-none | 0.8916 | 0.8570 |
 | `no_cp` feasible / true overlap | 0.9692 / 0.0164 | to be filled |
-| minFDE6 / brier-minFDE6 | 1.622 / 2.161 | to be filled |
-| MR6 / minADE6 | 0.230 / 0.773 | to be filled |
-| H6 ratio | to be filled | to be filled |
+| minFDE6 / brier-minFDE6 | 1.6225 / 2.1609 | 2.2347 / 2.8773 |
+| MR6 / minADE6 / minADE6-AV2 | 0.2299 / 0.7730 / 0.8455 | 0.3321 / 0.9662 / 1.0525 |
+| H6 ratio | 0.939 | to be filled |
 
-The blanks come from the `val_dev` dry runs in `docs/m4_runbook.md` §1.
+The blanks come from the HiVT-Lite `val_dev` planner report (`docs/m4_runbook.md` §1).
 
 ## 10. Disclosures
 
-1. Before the split existed, the original HiVT-Lite, Sugeno-CP and planner pipeline was
-   evaluated on all of `dataset/val`, which includes `val_final` (minFDE6 2.254,
+1. The original HiVT-Lite, Sugeno-CP and planner pipeline (`eval_sugeno_cp.py`) reported
+   results on all of `dataset/val`, which includes `val_final` (minFDE6 2.254,
    `feasible_rate` 0.974 without CP and 0.746 with it).
 2. HiVT-Lite's best epoch was selected on all of `dataset/val`.
 3. HiVT-Lite-Map's configuration was chosen on `val_dev`, which also served all gates.
 4. The G2a accuracy threshold was revised after a failed run, from an unmeasured 1.75 m to
    2.709 m (HiVT-Lite on the same data). G2b was not met.
-5. The head-choice rule (task 3.2) was not recorded before the full run, which used the
-   oriented head. The rule applied to `val_dev`: to be filled.
+5. The head-choice rule (task 3.2) picks the isotropic head, and the full run used the
+   oriented head anyway. Mean PN-T-sugeno `half_d` in window 11 was 6.688 m (oriented) and
+   6.642 m (isotropic), a ratio of 1.007 where the rule asked for at most 0.9. The difference
+   is negligible, and oriented was more accurate in the matched pair (`val_dev` minFDE6 2.953
+   against 3.086). The rule's values were recorded after the full run.
 6. The planner avoids only the focal agent. HiVT-Lite-Map's predictions for other agents are
    untrained and are never used as obstacles.
 7. AV2 picks focal agents using the future. Focal-only training may have learned from this
@@ -153,8 +170,12 @@ The blanks come from the `val_dev` dry runs in `docs/m4_runbook.md` §1.
     ISO-P-sugeno covers the stronger persistent event (one mode holds the whole future).
     The comparison measures the gain from calibrating the planner's event in the planner's
     coordinates; the ISO-T arms separate the two parts.
-11. On `val_dev` with HiVT-Lite-Map, true overlap over all scenarios was about the same with
-    PN-T tubes as with no tubes (0.0162 and 0.0164).
+11. Most true overlaps come from plans the planner marks infeasible. On `val_dev` with
+    HiVT-Lite-Map these account for all but 4 of about 200 overlaps with PN-T tubes, and all
+    but 1 of about 320 with ISO-P. Condition 2 therefore mostly compares trajectories that a
+    system would replace with a fallback. Over all scenarios overlap was about the same with
+    PN-T tubes as with no tubes (0.0162 and 0.0164); where both plans were feasible it was 4
+    scenarios against 88.
 
 ## 11. Running `val_final`
 

@@ -1,8 +1,7 @@
 # Tasks: planner-native conformal tubes + HiVT-Lite-Map
 
 Status: **M0–M3a and the M3b planner study done. G0, G1, G2a and G3a passed; G2b not met.
-M4 scripts and the preregistration draft are written; the `val_dev` dry runs, latency and
-locking are pending.** M0–M1 are merged (`bfca94e`); M2 onwards is on `feat/hivt-lite-map`
+M4: the preregistration is drafted and latency is measured; locking is pending.** M0–M1 are merged (`bfca94e`); M2 onwards is on `feat/hivt-lite-map`
 (PR #9).
 PRs follow milestone boundaries.
 
@@ -159,14 +158,14 @@ Commands: `docs/m2b_runbook.md` §1. The results were reported after M2b had run
   | `m2a_oriented` | 0.8327 vs 0.7218 | +11.09 pp | 0.0191 vs 0.0313 | 0.9010 |
   | `m2a_isotropic` | 0.8359 vs 0.7189 | +11.70 pp | 0.0198 vs 0.0311 | 0.9000 |
   | `m2a_fix2_focal` | 0.8623 vs 0.7534 | +10.89 pp | 0.0173 vs 0.0283 | 0.9030 |
-- [ ] 3.2 **Head choice** (before M2b): oriented if its PN-T-sugeno@0.1
+- [x] 3.2 **Head choice** (before M2b): oriented if its PN-T-sugeno@0.1
   `mean_half_d_window11_m` is ≥ 10% below the isotropic one at matched coverage; otherwise
   isotropic. The rule ignores accuracy, and the oriented head was also more accurate in the
   matched pair (`val_dev` minFDE6 2.953 vs 3.086). If the rule picks isotropic, the
   recommendation is to keep oriented anyway; either way the user decides and the decision
   goes into `docs/decisions.md`.
-  M2b used the oriented head. The `half_d` values are not recorded yet (command:
-  `docs/m4_runbook.md` §1).
+  **Rule overridden by the user; M2b used oriented.** The rule picks isotropic (`half_d`
+  6.688 m oriented, 6.642 m isotropic, ratio 1.007); reasons in `docs/decisions.md` (7).
 - [x] 3.3 **Gate G3a** on `m2a_fix2_focal` (can run on the CPU while M2b trains): the
   primary comparison gives ≥ +5 pp and passes non-inferiority. Failure action
   (requirements.md): report C2 for HiVT-Lite only and skip M5; M2b still runs.
@@ -190,7 +189,7 @@ Commands: `docs/m2b_runbook.md` §1. The results were reported after M2b had run
 
 ## M3b / M4 — Final evaluation
 
-- [ ] 5.1 Post-hoc study on the M2b model (`val_dev`), latency report (R5.4).
+- [x] 5.1 Post-hoc study on the M2b model (`val_dev`), latency report (R5.4).
   **Study done** (`runs/m3b_map_focal`; calibration n = 19,890, 12,439 eligible, checkpoint
   `191fa2448ba76b90…`). The report's verdict line reads "Gate G1" because the script labels
   every study that way; no gate is defined for M3b.
@@ -204,17 +203,22 @@ Commands: `docs/m2b_runbook.md` §1. The results were reported after M2b had run
   - `no_cp` reference: feasible 0.9692, overlap 0.0164, area 53.3 m².
   - PN-T overlap over all scenarios is about the same as with no tubes (0.0162 vs 0.0164).
   - Among each arm's feasible plans, true overlaps were: `no_cp` 114 of 12,056, ISO-P 1 of
-    9,836, PN-T-sugeno 4 of 11,013, PN-T-none 7 of 11,091. The sets differ between arms;
-    rerunning the study adds the paired comparison on common scenarios.
-  - Latency (R5.4): `scripts/latency_report.py` is written and **not yet run** on the GPU
-    (`docs/m4_runbook.md` §2).
+    9,835, PN-T-sugeno 4 of 11,013, PN-T-none 7 of 11,091. Paired on scenarios where both
+    plans are feasible: PN-T vs `no_cp` 4 vs 88 (n = 11,013, McNemar p = 1.0e-25), vs ISO-P
+    3 vs 1 (n = 9,834, p = 0.5), vs PN-T-none 4 vs 7 (n = 10,934, p = 0.25).
+  - H6 ratio 0.939. Sugeno weighting lowered feasibility in all 18 geometry × operator × α
+    cells; PN-T-sugeno vs PN-T-none: −0.63 pp, log10 p = −6.4.
+  - Latency (R5.4) done: batch 1, float32, RTX 4060, 1,000 calls. Total p50 / p95 / p99:
+    HiVT-Lite-Map 38.2 / 54.2 / 78.4 ms (forward 29.8 ms p50, plan 4.2 ms p50 and 42.3 ms
+    p99); HiVT-Lite 8.0 / 20.0 / 43.0 ms.
 - [ ] 5.2 Write and commit `docs/preregistration.md` (checkpoint hashes, commit, config
   hashes, primary endpoint, margins, thresholds).
   **Draft written, not locked** (no JSON block). Scripts: `scripts/eval_accuracy.py`
   (accuracy with bootstrap CIs), `scripts/prereg_values.py` (locked values and commands);
-  the lock now also checks the code commit. Remaining: review, `val_dev` dry runs
-  (`docs/m4_runbook.md`), fill the blanks, lock. Open decisions: 7 and 10 in
-  `docs/decisions.md`.
+  the lock now also checks the code commit. `val_dev` accuracy dry run: HiVT-Lite-Map
+  minFDE6 1.6225 [1.5879, 1.6578], brier 2.1609 [2.1263, 2.1968]; HiVT-Lite 2.2347, 2.8773.
+  Remaining: H7 (decision 11), the HiVT-Lite planner report for the last blanks, the locked
+  values.
 - [ ] 5.3 Single `val_final` run of the study for HiVT-Lite and HiVT-Lite-Map; accuracy
   metrics with bootstrap CIs; H1–H6 marked met or not met; disclosures (design.md §9).
 - [ ] 5.4 (Optional) AV2 test-server export, accuracy only.

@@ -13,7 +13,7 @@ These run the analysis code that `val_final` will use, so a problem shows up bef
 lock. They read the predictions exported for M1 and M3b.
 
 Planner studies. The same `--out-dir` reuses the saved planner chunks and adds H4–H6, the
-safety tables and the Sugeno-weighting test:
+step-by-step and safety tables and the Sugeno-weighting test:
 
 ```powershell
 python scripts/planner_cp_study.py --checkpoint runs/m2b_map_focal/final.pt --cache-dir cache --eval-split val_dev --workers 12 --out-dir runs/m3b_map_focal
