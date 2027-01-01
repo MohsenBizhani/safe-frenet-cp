@@ -1,8 +1,8 @@
 # Tasks: planner-native conformal tubes + HiVT-Lite-Map
 
 Status: **M0–M3a and the M3b planner study done. G0, G1, G2a and G3a passed; G2b not met.
-M4: the preregistration is locked (code commit `bdafd11`); the single `val_final` run is
-next.** M0–M1 are merged (`bfca94e`); M2 onwards is on `feat/hivt-lite-map`
+M4: `val_final` was run once; both primary comparisons and H7 pass, H1–H3 are not met
+(`docs/val_final_results.md`).** M0–M1 are merged (`bfca94e`); M2 onwards is on `feat/hivt-lite-map`
 (PR #9).
 PRs follow milestone boundaries.
 
@@ -222,6 +222,10 @@ Commands: `docs/m2b_runbook.md` §1. The results were reported after M2b had run
   +4.20 / +1.89 / +4.86 pp.
 - [ ] 5.3 Single `val_final` run of the study for HiVT-Lite and HiVT-Lite-Map; accuracy
   metrics with bootstrap CIs; H1–H7 marked met or not met; disclosures (design.md §9).
+  **Run done** (`docs/val_final_results.md`): PN-T vs ISO-P +9.04 pp (map) and +10.62 pp
+  (HiVT-Lite), H7 +3.32 and +4.68 pp, all four confirmatory tests pass. H1–H3 not met. One
+  deviation: the planner was not rebuilt (`cpp/` unchanged). Still to archive: the map
+  model's planner report and the conditional coverage.
 - [ ] 5.4 (Optional) AV2 test-server export, accuracy only.
 
 ## Optional

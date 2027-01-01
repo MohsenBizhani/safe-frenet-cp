@@ -1,6 +1,6 @@
 # Design: planner-native conformal tubes for a Frenet planner on AV2
 
-Status: **approved direction (pivot v2), not implemented.** Requirements:
+Status: **implemented through M4** (results: `docs/val_final_results.md`). Requirements:
 [requirements.md](requirements.md). Plan: [tasks.md](tasks.md).
 
 ---

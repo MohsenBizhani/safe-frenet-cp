@@ -1,6 +1,6 @@
 # Requirements: planner-native conformal tubes + HiVT-Lite-Map
 
-Status: **approved direction (pivot v2), not implemented.** No branch or commit exists.
+Status: **implemented through M4** (results: `docs/val_final_results.md`).
 Baseline: `main` at `cd4b0f1`. Design: [design.md](design.md). Plan: [tasks.md](tasks.md).
 
 ## Introduction
