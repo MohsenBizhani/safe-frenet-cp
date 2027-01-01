@@ -1,7 +1,8 @@
 # Tasks: planner-native conformal tubes + HiVT-Lite-Map
 
-Status: **M0 and M1 done (G0 and G1 passed, merged at `bfca94e`). M2a done on
-`feat/hivt-lite-map` (G2a passed with `m2a_fix2_focal`). Next: M3a, then M2b.**
+Status: **M0–M2b done and the M3b planner study done. G0, G1 and G2a passed; G2b not met.
+M3a (head comparison, G3a) not reported. Next: M4.** M0–M1 are merged (`bfca94e`); M2
+onwards is on `feat/hivt-lite-map` (PR #9).
 PRs follow milestone boundaries.
 
 Each task lists the requirements it covers. A gate blocks every later milestone until it
@@ -147,6 +148,9 @@ passes or you decide otherwise.
 
 Commands: `docs/m2b_runbook.md` §1.
 
+**Not reported.** No results for 3.1–3.3 were recorded before M2b ran. M3b (5.1) answers
+the G3a question on the full model.
+
 - [ ] 3.1 Export predictions and run the study on `val_dev` for `m2a_fix2_focal` (the
   configuration M2b scales up) and for the matched head pair `m2a_oriented` /
   `m2a_isotropic`.
@@ -162,21 +166,44 @@ Commands: `docs/m2b_runbook.md` §1.
 
 ## M2b — Full run (≈ 10–16 GPU-h)
 
-- [ ] 4.1 40 epochs on full `train_fit` with the locked configuration (2.8) and the head
+- [x] 4.1 40 epochs on full `train_fit` with the locked configuration (2.8) and the head
   from 3.2, outage-safe schedule, last epoch reported (`--select last`). Command:
   `docs/m2b_runbook.md` §2. Expected about 15.5 h. Do not pull code changes while it runs.
   Scaling estimate from the subset (not a gate): `val_dev` minFDE6 about 1.6–1.8,
   brier-minFDE6 about 2.2–2.4.
-- [ ] 4.2 **Gate G2b** (`val_dev` minFDE6 ≤ 1.50, brier-minFDE6 ≤ 2.15), from
+  **Done:** `runs/m2b_map_focal/final.pt` (SHA-256 `191fa2448ba76b90…`). `val_dev`
+  (12,439): minFDE6 1.622, brier-minFDE6 2.161, minADE6 0.773, MR6 0.230.
+- [x] 4.2 **Gate G2b** (`val_dev` minFDE6 ≤ 1.50, brier-minFDE6 ≤ 2.15), from
   `scripts/diagnose_m2a.py` (D1 val). `summarize_run.py` reports resources only for this
   run; its `g2a` field does not apply. If G2b fails, the failure action is to report it;
   the thresholds are not changed after the result.
+  **Not met:** minFDE6 1.622 > 1.50 and brier-minFDE6 2.161 > 2.15 (by 0.011). Report the
+  numbers as they are and make no claim of a strong predictor (requirements.md, G2b).
 
 ## M3b / M4 — Final evaluation
 
 - [ ] 5.1 Post-hoc study on the M2b model (`val_dev`), latency report (R5.4).
+  **Study done** (`runs/m3b_map_focal`; calibration n = 19,890, 12,439 eligible, checkpoint
+  `191fa2448ba76b90…`). The report's verdict line reads "Gate G1" because the script labels
+  every study that way; no gate is defined for M3b.
+  - PN-T-sugeno@0.1 vs ISO-P-sugeno@0.1: feasible 0.8854 vs 0.7907 (**+9.47 pp**, McNemar
+    log10 p = −351.8); true overlap 0.0162 vs 0.0258 (one-sided 95% upper bound of Δ
+    −0.81 pp, margin +0.5 pp); coverage 0.9017 [0.8963, 0.9069].
+  - PN-T-sugeno@0.1: mean slack 0.389, `half_d` window 6 / 11 = 3.45 / 4.93 m, box area
+    140.6 m² (ISO-P-sugeno 215.6).
+  - PN-T-none@0.1: feasible 0.8916, overlap 0.0165, coverage 0.9059, area 135.5 m²,
+    `half_d` 3.40 / 4.82 m.
+  - `no_cp` reference: feasible 0.9692, overlap 0.0164, area 53.3 m².
+  - **Open question for the report:** PN-T overlap is the same as with no tubes (0.0162 vs
+    0.0164). Feasible-only overlap per arm is in `report.json`
+    (`true_overlap_rate_feasible_only`) and has not been reported.
+  - Latency (R5.4) **not done**: no script exists yet.
 - [ ] 5.2 Write and commit `docs/preregistration.md` (checkpoint hashes, commit, config
   hash, primary endpoint, margins, thresholds).
+  **Needs first:** a script for `val_final` accuracy metrics with bootstrap CIs (5.3), under
+  the preregistration lock. None exists: `diagnose_m2a.py` refuses `val_final`,
+  `planner_cp_study.py` computes no accuracy metrics and `eval_sugeno_cp.py` only builds
+  HiVT-Lite. Open decisions: 7 and 8 in `docs/decisions.md`.
 - [ ] 5.3 Single `val_final` run of the study for HiVT-Lite and HiVT-Lite-Map; accuracy
   metrics with bootstrap CIs; H1–H6 marked met or not met; disclosures (design.md §9).
 - [ ] 5.4 (Optional) AV2 test-server export, accuracy only.
