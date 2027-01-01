@@ -56,6 +56,9 @@ CACHE_FIELDS = (
     "ego_valid",
 )
 SPEED_BINS = (0.0, 2.0, 8.0, 15.0, np.inf)
+# From the baseline to the primary arm, one change per step (design.md §4.1): the
+# timewise operator, then oriented sets, then calibration in the planner's frame.
+CHAIN = ("ISO-P", "ISO-T", "SR-T", "PN-T")
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -74,6 +77,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--bootstrap", type=int, default=10_000)
     parser.add_argument("--out-dir", type=Path, default=Path("runs/m1_study"))
     parser.add_argument("--prereg", type=Path, help="required for --eval-split val_final")
+    parser.add_argument(
+        "--print-config",
+        action="store_true",
+        help="print the analysis config and its hash, then exit without reading any split",
+    )
     args = parser.parse_args(argv)
     if args.calib_split == "val_final":
         parser.error("val_final may never be used for calibration")
@@ -164,7 +172,16 @@ def run_planner(args, data, scored, quantiles, run_hash, log) -> tuple[np.ndarra
 
     axes = scale_axes(data["pred"])
     chunks = [positions[i : i + args.chunk_size] for i in range(0, len(positions), args.chunk_size)]
-    todo = [c for c, rows in enumerate(chunks) if not (chunk_dir / f"chunk_{c:05d}.npz").is_file()]
+
+    def saved_rows_match(c):
+        """A chunk of another ``--chunk-size`` holds other rows and must be planned again."""
+        path = chunk_dir / f"chunk_{c:05d}.npz"
+        if not path.is_file():
+            return False
+        with np.load(path) as saved:
+            return np.array_equal(saved["rows"], chunks[c])
+
+    todo = [c for c in range(len(chunks)) if not saved_rows_match(c)]
     print(
         f"planner: {len(positions)} scenarios, {len(plans)} plans each, "
         f"{len(todo)}/{len(chunks)} chunks to go",
@@ -225,7 +242,7 @@ def run_planner(args, data, scored, quantiles, run_hash, log) -> tuple[np.ndarra
                 if not stopped and _over_time(args, start):
                     stopped = True  # let running chunks finish and save them
     log.add("planner", "plan_chunks", time.perf_counter() - start)
-    missing = [c for c in range(len(chunks)) if not (chunk_dir / f"chunk_{c:05d}.npz").is_file()]
+    missing = [c for c in range(len(chunks)) if not saved_rows_match(c)]
     if stopped or missing:
         return None, labels, True
 
@@ -233,6 +250,9 @@ def run_planner(args, data, scored, quantiles, run_hash, log) -> tuple[np.ndarra
     for c in range(len(chunks)):
         with np.load(chunk_dir / f"chunk_{c:05d}.npz") as saved:
             results[saved["rows"]] = saved["results"]
+    # NaN would read as "feasible" and "overlap" in the statistics.
+    if np.isnan(results[positions, :, study.PLAN_FIELDS.index("feasible")]).any():
+        raise RuntimeError(f"{chunk_dir} does not cover every scenario")
     return results, labels, False
 
 
@@ -360,6 +380,56 @@ def summarize(args, data, scored, quantiles, results, labels, calib_weights) -> 
             continue
         secondary[label] = study.mcnemar_exact(outcome(label, "feasible"), feasible_old)["p_value"]
     adjusted = study.holm(secondary)
+
+    def planned_safety(label):
+        return study.executed_safety(outcome(label, "feasible"), outcome(label, "overlap"))
+
+    none_label = f"PN-T-none@{study.PRIMARY_ALPHA}"
+    others = (baseline, study.NO_CP, none_label)
+    safety = {
+        "arms": {label: planned_safety(label) for label in (primary, *others)},
+        "paired_common_feasible": {
+            f"{primary} vs {other}": study.paired_safety(
+                outcome(primary, "feasible"),
+                outcome(primary, "overlap"),
+                outcome(other, "feasible"),
+                outcome(other, "overlap"),
+            )
+            for other in others
+        },
+    }
+    feasible_none = outcome(none_label, "feasible")
+    weighting = {
+        "comparison": f"{primary} vs {none_label}",
+        "delta_feasible_rate": float(feasible_new.mean() - feasible_none.mean()),
+        **study.mcnemar_exact(feasible_new, feasible_none),
+    }
+    steps = []
+    for before, after in itertools.pairwise(CHAIN):
+        old_label = f"{before}-sugeno@{study.PRIMARY_ALPHA}"
+        new_label = f"{after}-sugeno@{study.PRIMARY_ALPHA}"
+        new, old = outcome(new_label, "feasible"), outcome(old_label, "feasible")
+        new_overlap, old_overlap = outcome(new_label, "overlap"), outcome(old_label, "overlap")
+        steps.append(
+            {
+                "comparison": f"{new_label} vs {old_label}",
+                "delta_feasible_rate": float(new.mean() - old.mean()),
+                **study.mcnemar_exact(new, old),
+                "delta_true_overlap_rate": float(new_overlap.mean() - old_overlap.mean()),
+                "overlap_delta_upper95": study.paired_bootstrap_upper(
+                    new_overlap, old_overlap, args.bootstrap
+                ),
+            }
+        )
+    persistent = f"PN-P-sugeno@{study.PRIMARY_ALPHA}"
+    hypotheses = study.planner_hypotheses(
+        delta,
+        test["p_value"],
+        float(overlap_new.mean() - overlap_old.mean()),
+        overlap_upper,
+        arms[primary]["planner"]["mean_half_d_window11_m"],
+        arms[persistent]["planner"]["mean_half_d_window11_m"],
+    )
     return {
         "primary": {
             "comparison": f"{primary} vs {baseline}",
@@ -375,6 +445,10 @@ def summarize(args, data, scored, quantiles, results, labels, calib_weights) -> 
             "coverage_ci95_new": arms[primary]["coverage"]["ci95"],
             "g1": study.g1_decision(delta, test["p_value"], overlap_upper, coverage_upper),
         },
+        "hypotheses": hypotheses,
+        "safety": safety,
+        "steps": steps,
+        "exploratory_sugeno_weighting": weighting,
         "exploratory_feasibility_vs_baseline": {
             label: {
                 "delta_feasible_rate": arms[label]["planner"]["feasible_rate"]
@@ -392,6 +466,84 @@ def _fmt(value, digits) -> str:
     return "—" if value is None else f"{value:.{digits}f}"
 
 
+def _verdict(value) -> str:
+    return "n/a" if value is None else ("met" if value else "not met")
+
+
+def _p_text(p: float) -> str:
+    """Large n underflows p to 0.0, which must not be printed as a p-value."""
+    return "< 1e-300" if p < 1e-300 else f"= {p:.3g}"
+
+
+def _hypothesis_lines(hypotheses: dict) -> list[str]:
+    h4, h5, h6 = hypotheses["H4"], hypotheses["H5"], hypotheses["H6"]
+    return [
+        (
+            f"- H4 (Δ feasible ≥ +5 pp, McNemar p < 0.01; goal ≥ +10 pp): "
+            f"must {_verdict(h4['must'])}, goal {_verdict(h4['goal'])} "
+            f"(Δ {100 * h4['delta_feasible_rate']:+.2f} pp, p {_p_text(h4['p_value'])})"
+        ),
+        (
+            f"- H5 (overlap non-inferiority, +0.5 pp margin; goal Δ ≤ 0): "
+            f"must {_verdict(h5['must'])}, goal {_verdict(h5['goal'])} "
+            f"(Δ {100 * h5['overlap_delta']:+.2f} pp, upper bound "
+            f"{100 * h5['overlap_delta_upper95']:+.2f} pp)"
+        ),
+        (
+            f"- H6 (PN-T / PN-P half_d at window 11 ≤ 1.0; goal ≤ 0.9): "
+            f"must {_verdict(h6['must'])}, goal {_verdict(h6['goal'])} "
+            f"(ratio {_fmt(h6['half_d_window11_ratio_pn_t_over_pn_p'], 3)})"
+        ),
+    ]
+
+
+def _safety_lines(safety: dict) -> list[str]:
+    lines = [
+        "| arm | feasible plans | overlaps among them | feasible and overlap (all scenarios) |",
+        "|---|---|---|---|",
+    ]
+    for label, arm in safety["arms"].items():
+        lines.append(
+            f"| {label} | {arm['n_feasible']} | {arm['overlaps_among_feasible']} | "
+            f"{100 * arm['feasible_and_overlap_rate']:.3f}% |"
+        )
+    lines += [
+        "",
+        "Paired on the scenarios where both plans are feasible:",
+        "",
+        "| comparison | common n | overlaps a / b | only a / only b | exact McNemar p |",
+        "|---|---|---|---|---|",
+    ]
+    for name, pair in safety["paired_common_feasible"].items():
+        lines.append(
+            f"| {name} | {pair['n_common_feasible']} | {pair['overlaps_a']} / {pair['overlaps_b']} | "
+            f"{pair['only_a']} / {pair['only_b']} | {_p_text(pair['p_value']).lstrip('= ')} |"
+        )
+    return lines
+
+
+def _weighting_line(test: dict) -> str:
+    return (
+        f"- {test['comparison']}: Δ feasible {100 * test['delta_feasible_rate']:+.2f} pp "
+        f"({test['b_new_only']} / {test['c_old_only']} discordant, "
+        f"exact McNemar log10 p = {test['log10_p_value']:.1f})"
+    )
+
+
+def _step_lines(steps: list) -> list[str]:
+    lines = [
+        "| comparison | Δ feasible | McNemar log10 p | Δ true overlap | upper 95% bound |",
+        "|---|---|---|---|---|",
+    ]
+    for step in steps:
+        lines.append(
+            f"| {step['comparison']} | {100 * step['delta_feasible_rate']:+.2f} pp | "
+            f"{step['log10_p_value']:.1f} | {100 * step['delta_true_overlap_rate']:+.2f} pp | "
+            f"{100 * step['overlap_delta_upper95']:+.2f} pp |"
+        )
+    return lines
+
+
 def markdown_report(report: dict) -> str:
     primary = report["primary"]
     lines = [
@@ -403,12 +555,12 @@ def markdown_report(report: dict) -> str:
             f"eligible evaluation scenarios n = {primary['n']}."
         ),
         "",
-        f"## Gate G1: **{primary['g1']}**",
+        f"## Primary comparison (G1 thresholds): **{primary['g1']}**",
         "",
         (
             f"- {primary['comparison']}: feasible {primary['feasible_rate_new']:.4f} vs "
             f"{primary['feasible_rate_baseline']:.4f} (Δ {100 * primary['delta_feasible_rate']:+.2f} pp, "
-            f"exact McNemar p = {primary['mcnemar']['p_value']:.3g})"
+            f"exact McNemar log10 p = {primary['mcnemar']['log10_p_value']:.1f})"
         ),
         (
             f"- true overlap {primary['true_overlap_rate_new']:.4f} vs "
@@ -419,6 +571,22 @@ def markdown_report(report: dict) -> str:
             f"- coverage 95% CI of the new arm: [{primary['coverage_ci95_new'][0]:.4f}, "
             f"{primary['coverage_ci95_new'][1]:.4f}]"
         ),
+        "",
+        "## Hypotheses H4–H6 (evaluated on this split)",
+        "",
+        *_hypothesis_lines(report["hypotheses"]),
+        "",
+        "## From ISO-P to PN-T, one change per step",
+        "",
+        *_step_lines(report["steps"]),
+        "",
+        "## Safety decomposition (exploratory)",
+        "",
+        *_safety_lines(report["safety"]),
+        "",
+        "## Sugeno weighting (exploratory)",
+        "",
+        _weighting_line(report["exploratory_sugeno_weighting"]),
         "",
         "## Arms",
         "",
@@ -442,9 +610,9 @@ def markdown_report(report: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def run(args: argparse.Namespace) -> int:
-    checkpoint_sha = file_sha256(args.checkpoint)
-    analysis_config = {
+def build_analysis_config(args: argparse.Namespace, checkpoint_sha: str) -> dict:
+    """What the preregistration pins down: everything that changes the reported numbers."""
+    return {
         "study_version": STUDY_VERSION,
         "checkpoint_sha256": checkpoint_sha,
         "calib_split": args.calib_split,
@@ -456,7 +624,15 @@ def run(args: argparse.Namespace) -> int:
         "half_length": study.HALF_LENGTH_M,
         "half_width": study.HALF_WIDTH_M,
     }
+
+
+def run(args: argparse.Namespace) -> int:
+    checkpoint_sha = file_sha256(args.checkpoint)
+    analysis_config = build_analysis_config(args, checkpoint_sha)
     analysis_hash = config_hash(analysis_config)
+    if args.print_config:
+        print(json.dumps({"analysis_config_sha256": analysis_hash, **analysis_config}, indent=2))
+        return 0
     require_val_final_access(
         args.eval_split, args.prereg, [checkpoint_sha], analysis_hash, purpose="planner_cp_study"
     )
@@ -502,6 +678,8 @@ def run(args: argparse.Namespace) -> int:
             "analysis_config_sha256": analysis_hash,
             "calib_split": args.calib_split,
             "eval_split": args.eval_split,
+            "calib_cache_manifest_sha256": calib["manifest_sha256"],
+            "eval_cache_manifest_sha256": evaluation["manifest_sha256"],
             "n_calibration": int(calib_scored["keep"].sum()),
             "n_calibration_total": len(calib_scored["keep"]),
             "n_eval_total": len(eval_scored["keep"]),

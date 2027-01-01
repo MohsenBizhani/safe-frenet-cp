@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import os
@@ -41,6 +42,7 @@ from src.data.cached_dataset import CachedSceneDataset, ResumableBatchSampler, i
 from src.data.splits import DEFAULT_VAL_FINAL_CSV, val_final_overlap
 from src.predictor.dataset import AV2MotionDataset
 from src.predictor.hivt_lite import HiVTLite, HiVTLiteLoss
+from src.predictor.hivt_lite_map import HiVTLiteMap, HiVTLiteMapLoss, batch_inputs
 from src.predictor.timing import estimate_remaining, format_duration
 from src.runtime.checkpoint import (
     CheckpointError,
@@ -114,6 +116,51 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--train-split", default="train_fit", help="cache split for training")
     parser.add_argument("--val-split", default="val_dev", help="cache split for validation")
+    parser.add_argument("--model", choices=("hivt_lite", "hivt_lite_map"), default="hivt_lite")
+    parser.add_argument(
+        "--head",
+        choices=("oriented", "isotropic"),
+        default="oriented",
+        help="hivt_lite_map: Laplace scales along the motion direction or the agent heading",
+    )
+    parser.add_argument(
+        "--other-agent-weight", type=float, default=0.5, help="hivt_lite_map loss weight"
+    )
+    parser.add_argument(
+        "--mode-query",
+        choices=("add", "concat"),
+        default="add",
+        help="hivt_lite_map: add the mode embedding to the agent token, or concatenate them",
+    )
+    parser.add_argument(
+        "--agent-neighbors",
+        choices=("knn", "all_agents"),
+        default="knn",
+        help="hivt_lite_map fusion: agents attend to their nearest tokens, or to every "
+        "agent plus their --agent-map-knn nearest map elements",
+    )
+    parser.add_argument("--agent-map-knn", type=int, default=32)
+    parser.add_argument(
+        "--decoder-knn",
+        type=int,
+        default=48,
+        help="hivt_lite_map decoder tokens per agent; >= 32 + M means every valid token",
+    )
+    parser.add_argument(
+        "--grad-accum", type=int, default=1, help="micro-batches per optimizer step"
+    )
+    parser.add_argument(
+        "--weight-decay",
+        type=float,
+        help="AdamW weight decay; hivt_lite_map applies it to weight matrices only "
+        "(default: 0.01 on every parameter, the torch AdamW default)",
+    )
+    parser.add_argument(
+        "--train-subset-fraction",
+        type=float,
+        help="train on a fixed hash subset of the training split (cache only)",
+    )
+    parser.add_argument("--train-subset-seed", type=int, default=7)
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=3e-4)
@@ -175,6 +222,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "max_val_scenarios",
         "timing_every",
         "max_steps_this_run",
+        "grad_accum",
+        "agent_map_knn",
+        "decoder_knn",
     ):
         value = getattr(args, name)
         if value is not None and value < 1:
@@ -185,6 +235,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--lr must be positive")
     if args.warmup_epochs < 0 or not 0.0 <= args.min_lr_ratio <= 1.0:
         parser.error("--warmup-epochs must be >= 0 and --min-lr-ratio in [0, 1]")
+    if args.train_subset_fraction is not None:
+        if not 0.0 < args.train_subset_fraction <= 1.0:
+            parser.error("--train-subset-fraction must lie in (0, 1]")
+        if args.cache_dir is None:
+            parser.error("--train-subset-fraction needs --cache-dir")
+    if args.model == "hivt_lite_map" and args.cache_dir is None:
+        parser.error("--model hivt_lite_map reads map fields from the cache: pass --cache-dir")
     if args.max_hours is not None and args.max_hours <= 0:
         parser.error("--max-hours must be positive")
     if args.checkpoint_minutes <= 0:
@@ -287,15 +344,21 @@ def _autocast(device: torch.device, amp: str) -> torch.amp.autocast:
 
 @torch.no_grad()
 def evaluate(
-    model: nn.Module, loader: DataLoader, device: torch.device, amp: str
+    model: nn.Module, loader: DataLoader, device: torch.device, amp: str, forward=None
 ) -> dict[str, float]:
-    """Return minADE6, minFDE6 and MR6 averaged over scenarios."""
+    """Return minADE6, minFDE6 and MR6 averaged over scenarios.
+
+    ``forward(model, batch)`` runs the model; by default ``model(agent_hist, agent_hist_mask)``.
+    """
     model.eval()
     results: dict[str, list[Tensor]] = {"min_ade": [], "min_fde": [], "miss": []}
     for batch in loader:
         batch = _to_device(batch, device)
         with _autocast(device, amp):
-            pred = model(batch["agent_hist"], batch["agent_hist_mask"])
+            if forward is None:
+                pred = model(batch["agent_hist"], batch["agent_hist_mask"])
+            else:
+                pred = forward(model, batch)
         metrics = compute_forecasting_metrics(
             pred["loc"], batch["focal_fut"], batch["focal_fut_mask"]
         )
@@ -375,6 +438,85 @@ def _write_json_atomic(path: Path, obj) -> None:
     tmp_path.replace(path)
 
 
+# -- models ---------------------------------------------------------------------------
+
+TARGET_FIELDS = ("focal_fut", "focal_fut_mask", "agent_fut", "agent_fut_mask")
+
+
+def build_model(args: argparse.Namespace) -> tuple[nn.Module, nn.Module]:
+    if args.model == "hivt_lite":
+        return HiVTLite(), HiVTLiteLoss()
+    model = HiVTLiteMap(
+        head=args.head,
+        mode_query=args.mode_query,
+        agent_neighbors=args.agent_neighbors,
+        agent_map_knn=args.agent_map_knn,
+        decoder_knn=args.decoder_knn,
+    )
+    return model, HiVTLiteMapLoss(other_weight=args.other_agent_weight)
+
+
+def model_fields(args: argparse.Namespace) -> tuple[str, ...]:
+    if args.model == "hivt_lite":
+        return HIVT_LITE_FIELDS
+    return (*HiVTLiteMap.input_keys, *TARGET_FIELDS)
+
+
+def model_config(model: nn.Module) -> dict:
+    return dict(getattr(model, "config", {}))
+
+
+def forward_batch(model: nn.Module, batch: dict) -> dict:
+    """Run either model on a batch dict, reading only its input fields."""
+    if isinstance(model, HiVTLiteMap):
+        args, kwargs = batch_inputs(batch)
+        return model(*args, **kwargs)
+    return model(batch["agent_hist"], batch["agent_hist_mask"])
+
+
+def loss_batch(criterion: nn.Module, pred: dict, batch: dict) -> dict:
+    if isinstance(criterion, HiVTLiteMapLoss):
+        return criterion(pred, batch["agent_fut"], batch["agent_fut_mask"])
+    return criterion(pred, batch["focal_fut"], batch["focal_fut_mask"])
+
+
+def build_optimizer(args: argparse.Namespace, model: nn.Module) -> torch.optim.Optimizer:
+    if args.model == "hivt_lite":
+        kwargs = {} if args.weight_decay is None else {"weight_decay": args.weight_decay}
+        return torch.optim.AdamW(model.parameters(), lr=args.lr, **kwargs)
+    decay = 0.01 if args.weight_decay is None else args.weight_decay
+    no_decay_modules = (nn.LayerNorm, nn.Embedding)
+    skip = set()
+    for module in model.modules():
+        if isinstance(module, no_decay_modules):
+            skip.update(id(p) for p in module.parameters(recurse=False))
+    groups = {"decay": [], "no_decay": []}
+    for name, param in model.named_parameters():
+        plain = (
+            param.dim() < 2
+            or id(param) in skip
+            or name.endswith(("mode_embed", "summary_token", "time_embed", "freqs"))
+        )
+        groups["no_decay" if plain else "decay"].append(param)
+    return torch.optim.AdamW(
+        [
+            {"params": groups["decay"], "weight_decay": decay},
+            {"params": groups["no_decay"], "weight_decay": 0.0},
+        ],
+        lr=args.lr,
+    )
+
+
+def subset_rows(scenario_ids: Sequence[str], fraction: float, seed: int) -> list[int]:
+    """Rows whose id hashes below ``fraction`` (independent of order and other ids)."""
+    rows = []
+    for row, scenario_id in enumerate(scenario_ids):
+        digest = hashlib.sha256(f"{seed}:{scenario_id}".encode()).digest()
+        if int.from_bytes(digest[:8], "big") / 2**64 < fraction:
+            rows.append(row)
+    return rows
+
+
 # -- data ---------------------------------------------------------------------------
 
 
@@ -391,8 +533,9 @@ def build_datasets(args: argparse.Namespace):
         )
         return train_set, val_set, None
 
-    train_set = CachedSceneDataset(args.cache_dir, args.train_split, fields=HIVT_LITE_FIELDS)
-    val_set = CachedSceneDataset(args.cache_dir, args.val_split, fields=HIVT_LITE_FIELDS)
+    fields = model_fields(args)
+    train_set = CachedSceneDataset(args.cache_dir, args.train_split, fields=fields)
+    val_set = CachedSceneDataset(args.cache_dir, args.val_split, fields=fields)
     ids_csv = Path(train_set.manifest["ids_csv"])
     if args.train_csv is None:
         # Recorded in metrics.json, where eval_sugeno_cp.py checks the training split.
@@ -405,10 +548,15 @@ def build_datasets(args: argparse.Namespace):
     return train_set, val_set, cache_hash
 
 
-def _rows(dataset, limit: int | None) -> int | list[int]:
-    if limit is None or limit >= len(dataset):
-        return len(dataset)
-    return list(range(limit))
+def _rows(dataset, limit: int | None, args=None) -> int | list[int]:
+    rows = list(range(len(dataset)))
+    if args is not None and args.train_subset_fraction is not None:
+        rows = subset_rows(
+            dataset.scenario_ids(), args.train_subset_fraction, args.train_subset_seed
+        )
+    if limit is not None:
+        rows = rows[:limit]
+    return len(dataset) if len(rows) == len(dataset) else rows
 
 
 def build_loader(dataset, sampler: ResumableBatchSampler, args, device) -> DataLoader:
@@ -449,7 +597,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     train_set, val_set, cache_hash = build_datasets(args)
     check_validation_split(val_set, args.val_final_csv, args.allow_val_final)
     train_sampler = ResumableBatchSampler(
-        _rows(train_set, args.max_train_scenarios), args.batch_size, seed=args.seed
+        _rows(train_set, args.max_train_scenarios, args), args.batch_size, seed=args.seed
     )
     val_sampler = ResumableBatchSampler(
         _rows(val_set, args.max_val_scenarios), args.batch_size, shuffle=False
@@ -462,9 +610,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"val={len(val_sampler.rows)} cache={'on' if cache_hash else 'off'}"
     )
 
-    model = HiVTLite().to(device)
-    criterion = HiVTLiteLoss()
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
+    model, criterion = build_model(args)
+    model.to(device)
+    optimizer = build_optimizer(args, model)
+    print(f"model={args.model} parameters={sum(p.numel() for p in model.parameters())}")
     # Loss scaling is only needed for fp16.
     scaler = torch.amp.GradScaler(device.type, enabled=amp == "fp16")
 
@@ -514,8 +663,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         start = time.perf_counter()
         progress["train_seconds"] = elapsed()
         state = {
-            "model_name": "hivt_lite",
-            "model_config": {},
+            "model_name": args.model,
+            "model_config": model_config(model),
             "model_state_dict": model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "scheduler_state_dict": {
@@ -547,7 +696,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if deadline is None:
             return False
         recent = step_times[-50:]
-        step_estimate = sum(recent) / len(recent) if recent else 0.0
+        # step_times holds micro-batches; an optimizer step takes grad_accum of them.
+        step_estimate = args.grad_accum * sum(recent) / len(recent) if recent else 0.0
         needed = step_estimate + session["save_seconds"] + STOP_MARGIN_SECONDS
         return time.perf_counter() + needed >= deadline
 
@@ -568,18 +718,41 @@ def main(argv: Sequence[str] | None = None) -> int:
             model.train()
 
             last_tick = time.perf_counter()
+            accum = args.grad_accum
             for batch_index, batch in enumerate(train_loader, start=start_batch):
                 timing.add("train", "data_wait", time.perf_counter() - last_tick)
-                if should_stop():
+                group_start = batch_index - batch_index % accum
+                group_size = min(accum, batches_per_epoch - group_start)
+                first, final = (
+                    batch_index == group_start,
+                    batch_index - group_start + 1 == group_size,
+                )
+                # Stops and saves happen only between optimizer steps.
+                if first and should_stop():
                     raise _Stop(epoch, batch_index)
                 step_start = time.perf_counter()
-                for group in optimizer.param_groups:
-                    group["lr"] = args.lr * lr_factor(args, epoch, batch_index, batches_per_epoch)
+                if first:
+                    optimizer.zero_grad(set_to_none=True)
+                    for group in optimizer.param_groups:
+                        group["lr"] = args.lr * lr_factor(
+                            args, epoch, batch_index, batches_per_epoch
+                        )
                 timed = progress["global_step"] % args.timing_every == 0
-                _train_step(
-                    batch, model, criterion, optimizer, scaler, device, amp, progress, timing, timed
+                _micro_step(
+                    batch,
+                    model,
+                    criterion,
+                    scaler,
+                    device,
+                    amp,
+                    progress,
+                    timing,
+                    timed,
+                    group_size,
                 )
-                session["steps"] += 1
+                if final:
+                    _optimizer_step(model, optimizer, scaler, progress, timing, timed)
+                    session["steps"] += 1
                 now = time.perf_counter()
                 step_times.append(now - step_start)
                 timing.add("train", "step_total", now - step_start)
@@ -588,7 +761,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if progress["global_step"] % SUMMARY_EVERY_STEPS == 0:
                     timing.flush_summaries(epoch=epoch, step=progress["global_step"])
                     timing.write_memory(epoch=epoch, step=progress["global_step"])
-                if now - session["last_save"] >= args.checkpoint_minutes * 60.0:
+                if final and now - session["last_save"] >= args.checkpoint_minutes * 60.0:
                     save_resume(epoch, batch_index + 1)
                 last_tick = time.perf_counter()
 
@@ -599,7 +772,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 for key, value in progress["epoch_totals"].items()
             }
             with timing.span("eval", "inference"):
-                val_metrics = evaluate(model, val_loader, device, amp)
+                val_metrics = evaluate(model, val_loader, device, amp, forward_batch)
             epoch_seconds = time.perf_counter() - epoch_start
             _end_of_epoch(
                 args,
@@ -638,23 +811,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     return exit_code
 
 
-def _train_step(batch, model, criterion, optimizer, scaler, device, amp, progress, timing, timed):
+def _micro_step(batch, model, criterion, scaler, device, amp, progress, timing, timed, group):
+    """Forward and backward of one micro-batch; gradients are divided by the group size."""
     with timing.cuda_span("train", "h2d", enabled=timed):
         batch = _to_device(batch, device)
     count = int(batch["focal_fut_mask"].any(dim=1).sum())
     if count == 0:
         return
-    optimizer.zero_grad(set_to_none=True)
     with _autocast(device, amp):
         with timing.cuda_span("train", "forward", enabled=timed):
-            pred = model(batch["agent_hist"], batch["agent_hist_mask"])
+            pred = forward_batch(model, batch)
         with timing.cuda_span("train", "loss", enabled=timed):
-            losses = criterion(pred, batch["focal_fut"], batch["focal_fut_mask"])
+            losses = loss_batch(criterion, pred, batch)
     if not torch.isfinite(losses["loss"]):
         raise FloatingPointError("training loss is not finite; try --amp bf16 or --amp off")
-
     with timing.cuda_span("train", "backward", enabled=timed):
-        scaler.scale(losses["loss"]).backward()
+        scaler.scale(losses["loss"] / group).backward()
+    for key in progress["epoch_totals"]:
+        progress["epoch_totals"][key] += losses[key].item() * count
+    progress["epoch_scenarios"] += count
+
+
+def _optimizer_step(model, optimizer, scaler, progress, timing, timed):
     with timing.cuda_span("train", "optimizer", enabled=timed):
         scaler.unscale_(optimizer)  # so that clipping sees the true gradient norm
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=MAX_GRAD_NORM)
@@ -662,24 +840,27 @@ def _train_step(batch, model, criterion, optimizer, scaler, device, amp, progres
         scaler.update()
     progress["global_step"] += 1
 
-    for key in progress["epoch_totals"]:
-        progress["epoch_totals"][key] += losses[key].item() * count
-    progress["epoch_scenarios"] += count
-
 
 def _save_eval_checkpoint(path: Path, model, optimizer, epoch: int, val_metrics: dict) -> None:
-    """The checkpoint format read by eval_sugeno_cp.py (unchanged keys)."""
+    """The checkpoint format read by eval_sugeno_cp.py (unchanged keys for HiVT-Lite).
+
+    Other models also store ``model_name`` and ``model_config``.
+    """
     tmp_path = path.with_name(path.name + ".tmp")
-    torch.save(
-        {
-            "model_state_dict": model.state_dict(),
-            "optimizer_state_dict": optimizer.state_dict(),
-            "epoch": epoch,
-            "val_metrics": val_metrics,
-        },
-        tmp_path,
-    )
+    state = {
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "epoch": epoch,
+        "val_metrics": val_metrics,
+    }
+    if isinstance(model, HiVTLiteMap):
+        state.update(model_name="hivt_lite_map", model_config=model_config(model))
+    torch.save(state, tmp_path)
     tmp_path.replace(path)
+
+
+def best_checkpoint_name(model_name: str) -> str:
+    return CHECKPOINT_NAME if model_name == "hivt_lite" else f"best_{model_name}.pt"
 
 
 def _end_of_epoch(
@@ -697,7 +878,7 @@ def _end_of_epoch(
 ):
     if args.select == "best_val" and val_metrics["minFDE6"] < progress["best_fde"]:
         progress["best_fde"] = val_metrics["minFDE6"]
-        path = args.save_dir / CHECKPOINT_NAME
+        path = args.save_dir / best_checkpoint_name(args.model)
         _save_eval_checkpoint(path, model, optimizer, epoch, val_metrics)
 
     eta_seconds = estimate_remaining(elapsed_seconds, epoch, args.epochs)

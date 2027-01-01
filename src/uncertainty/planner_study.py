@@ -264,8 +264,18 @@ def mcnemar_exact(new, old) -> dict:
     new, old = np.asarray(new, dtype=bool), np.asarray(old, dtype=bool)
     b, c = int((new & ~old).sum()), int((~new & old).sum())
     n = b + c
-    p = 1.0 if n == 0 else min(1.0, 2.0 * binom_cdf(min(b, c), n, 0.5))
-    return {"b_new_only": b, "c_old_only": c, "p_value": p}
+    if n == 0:
+        return {"b_new_only": b, "c_old_only": c, "p_value": 1.0, "log10_p_value": 0.0}
+    # log10 as well: with large n the p-value underflows to 0.0 in double precision.
+    logs = _log_binom_pmf(np.arange(min(b, c) + 1), n, 0.5)
+    top = logs.max()
+    log_p = min(0.0, math.log(2.0) + top + math.log(np.exp(logs - top).sum()))
+    return {
+        "b_new_only": b,
+        "c_old_only": c,
+        "p_value": math.exp(log_p),
+        "log10_p_value": log_p / math.log(10.0),
+    }
 
 
 def paired_bootstrap_upper(new, old, resamples=10_000, level=0.95, seed=0) -> float:
@@ -287,6 +297,75 @@ def holm(p_values: dict[str, float]) -> dict[str, float]:
         running = max(running, min(1.0, (len(ordered) - rank) * p))
         adjusted[name] = running
     return adjusted
+
+
+def paired_safety(feasible_a, overlap_a, feasible_b, overlap_b) -> dict:
+    """True overlap of two arms on the scenarios where both plans are feasible.
+
+    Comparing each arm's own feasible-only rate is confounded, because each arm
+    drops a different set of scenarios. ``only_a`` / ``only_b`` count the
+    discordant pairs of the exact McNemar test.
+    """
+    common = np.asarray(feasible_a, dtype=bool) & np.asarray(feasible_b, dtype=bool)
+    a = np.asarray(overlap_a, dtype=bool)[common]
+    b = np.asarray(overlap_b, dtype=bool)[common]
+    test = mcnemar_exact(a, b)
+    return {
+        "n_common_feasible": int(common.sum()),
+        "overlaps_a": int(a.sum()),
+        "overlaps_b": int(b.sum()),
+        "rate_a": float(a.mean()) if a.size else None,
+        "rate_b": float(b.mean()) if b.size else None,
+        "only_a": test["b_new_only"],
+        "only_b": test["c_old_only"],
+        "p_value": test["p_value"],
+    }
+
+
+def executed_safety(feasible, overlap) -> dict:
+    """Overlap counts of one arm, with the share of scenarios that are feasible and overlap."""
+    feasible, overlap = np.asarray(feasible, dtype=bool), np.asarray(overlap, dtype=bool)
+    n_feasible, n_overlap = int(feasible.sum()), int((feasible & overlap).sum())
+    return {
+        "n": int(feasible.size),
+        "n_feasible": n_feasible,
+        "overlaps_among_feasible": n_overlap,
+        "feasible_only_rate": n_overlap / n_feasible if n_feasible else None,
+        # Assumes that an infeasible plan is replaced by a safe fallback, which is not shown.
+        "feasible_and_overlap_rate": n_overlap / max(feasible.size, 1),
+    }
+
+
+def planner_hypotheses(
+    delta_feasible, p_value, overlap_delta, overlap_upper, half_d_timewise, half_d_persistent
+) -> dict:
+    """H4 to H6 (requirements.md) from the primary comparison; None where undefined."""
+    ratio = (
+        half_d_timewise / half_d_persistent
+        if half_d_timewise is not None and half_d_persistent
+        else None
+    )
+    h4 = delta_feasible >= 0.05 and p_value < 0.01
+    h5 = overlap_upper <= 0.005
+    return {
+        "H4": {
+            "delta_feasible_rate": delta_feasible,
+            "p_value": p_value,
+            "must": bool(h4),
+            "goal": bool(h4 and delta_feasible >= 0.10),
+        },
+        "H5": {
+            "overlap_delta": overlap_delta,
+            "overlap_delta_upper95": overlap_upper,
+            "must": bool(h5),
+            "goal": bool(h5 and overlap_delta <= 0.0),
+        },
+        "H6": {
+            "half_d_window11_ratio_pn_t_over_pn_p": ratio,
+            "must": None if ratio is None else bool(ratio <= 1.0 + 1e-9),
+            "goal": None if ratio is None else bool(ratio <= 0.9),
+        },
+    }
 
 
 def g1_decision(delta_feasible, p_value, overlap_upper, coverage_upper) -> str:

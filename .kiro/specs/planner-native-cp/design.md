@@ -1,6 +1,6 @@
 # Design: planner-native conformal tubes for a Frenet planner on AV2
 
-Status: **approved direction (pivot v2), not implemented.** Requirements:
+Status: **implemented through M4** (results: `docs/val_final_results.md`). Requirements:
 [requirements.md](requirements.md). Plan: [tasks.md](tasks.md).
 
 ---
@@ -201,6 +201,8 @@ calibration split is reported alongside for continuity.
   - Feasibility: exact McNemar test on paired outcomes.
   - Safety: `true_overlap_rate` difference, with a paired-bootstrap (10,000) one-sided 95%
     upper bound that must be ≤ +0.5 pp.
+- **Second confirmatory test (H7, added before `val_final`):** PN-T-sugeno vs SR-T-sugeno,
+  in the order fixed by `docs/preregistration.md` §5.
 - **Everything else** is exploratory, with Holm-adjusted p-values.
 - **Curves.** `feasible_rate` and blocked area against empirical coverage across the three
   α values, per geometry.
@@ -231,8 +233,14 @@ NumPy.
   `scaled_dot_product_attention`.
 - **Map elements:** a two-stage PointNet over 20 points. Point features: local `(x, y)/10`,
   segment vector, width/10. Embeddings for kind (lane, crosswalk), lane type and flags.
-- **Fusion:** 3 relative-pose attention layers over `A + M` tokens (32 + M). Each token
-  attends to its k = 32 nearest valid tokens by anchor distance.
+- **Fusion:** 3 relative-pose attention layers over `A + M` tokens (32 + M).
+  - Each agent token attends to all 32 agent slots (masked by presence, as in HiVT-Lite)
+    plus its 32 nearest valid map elements (`--agent-neighbors all_agents
+    --agent-map-knn 32`). Each map token attends to its 32 nearest valid tokens of either
+    kind.
+  - In M2a every token attended to its 32 nearest tokens of either kind. The focal agent
+    then saw a median of only 9 of its 32 agents; the change is F2 in
+    `docs/m2a_audit.md`.
   - The candidate tensor for kNN is `cdist` on the `[B, A + M, 2]` anchors only, never on
     lane points (asserted in a test).
   - The relation feature is a Fourier embedding (8 frequencies) of distance, bearing
@@ -241,11 +249,16 @@ NumPy.
 ### 5.3 Decoder
 
 Up to 8 predicted agents per scene: the focal agent, then SCORED_TRACK agents by distance.
+All 8 slots are decoded, but with the focal-only loss (§5.5) only slot 0 is supervised and
+used downstream. The other slots' outputs are not trained predictions.
 
-1. **Proposal** (2 layers): 6 learned mode queries plus the agent token. Each layer
-   cross-attends to the agent's 48 nearest scene tokens (relation embedding per (agent,
-   token), shared over modes), then self-attends over modes. Outputs are Cartesian deltas
-   (cumulative sum, agent frame) and per-axis scales.
+1. **Proposal** (2 layers): each of the 6 mode queries is an MLP of
+   `[LayerNorm(agent token); mode embedding]` (`--mode-query concat`, as in HiVT-Lite's
+   decoder; M2a added the mode embedding to the much larger agent token, F1 in the audit).
+   Each layer cross-attends to every valid scene token (`--decoder-knn 192`; M2a used the
+   48 nearest, which missed the lane nearest the true endpoint in 35% of scenarios, F3),
+   with a relation embedding per (agent, token) shared over modes, then self-attends over
+   modes. Outputs are Cartesian deltas (cumulative sum, agent frame) and per-axis scales.
 2. **Refinement** (1 layer, QCNet-style): a GRU embeds the proposal, followed by scene
    cross-attention and mode self-attention. Gradients are stopped at the proposal output.
    Outputs: offsets `Δxy` (agent frame), oriented scales `(b_along, b_across)` and `π`.
@@ -260,7 +273,15 @@ An isotropic-head variant keeps per-axis scales in the agent frame
 
 ### 5.5 Loss
 
-Per predicted agent with valid future steps; the focal agent has weight 1.0, the others 0.5.
+Only the focal agent is supervised: weight 1.0 for slot 0 and 0 for the other predicted
+agents (`--other-agent-weight 0`). The M2a plan weighted the others 0.5. That taught a
+"stationary agents stay put" prior from parked non-focal agents: 77% of non-focal scored
+tracks are stationary at t = 49 and only 9% of those start, against 75–84% of stationary
+focal agents. Focal-only training lowered `val_dev` minFDE6 from 2.707 to 2.136 on the 25%
+subset (`docs/m2a_audit.md`). The cost: non-focal predictions are untrained (minFDE6
+0.755 → 3.297), so they must not be used as planner obstacles. AV2 selects focal tracks
+using their future, so this prior is specific to the focal-agent population on which the
+conformal guarantee and the planner study are stated.
 Losses and frame transforms run in float32 inside the bf16 autocast region.
 
 ```text
@@ -275,20 +296,20 @@ L = Σ_a w_a (L_prop + L_ref + L_cls)
 Mode diversity comes from winner-takes-all with anchor-free queries (as in QCNet and DeMo).
 No extra diversity term is used.
 
-### 5.6 Budget (estimates; gates decide)
+### 5.6 Budget (measured on the RTX 4060 in M2a, `m2a_fix2_focal`)
 
-- **Parameters:** about 2.7 M (temporal 0.42 M, map 0.11 M, relation 0.05 M, fusion
-  0.69 M, proposal 0.72 M, refinement + GRU 0.55 M, heads 0.2 M). Cap 5.0 M.
-- **Memory at batch 32, bf16:** about 2.2 GB of activations, plus CUDA context and
-  fragmentation, gives a predicted reserved memory of about 3.2 GB. Gate: reserved
-  ≤ 5.0 GB and free ≥ 0.75 GB.
+- **Parameters:** 2,848,753 (M2a model 2,749,297 plus 0.1 M for the concat query MLP).
+  Cap 5.0 M.
+- **Memory at batch 32, bf16:** 3.76 GB allocated, 4.29 GB reserved, at least 0.78 GB free
+  with the Windows desktop on the same GPU. Gate: reserved ≤ 5.0 GB and free ≥ 0.75 GB.
 - **Fallbacks:** activation checkpointing of the fusion layers, then k = 24.
 - `torch.compile` is not used, because Triton is not officially supported on Windows.
 - **Optimizer:** AdamW, effective batch 64 (32 × 2 accumulation), peak lr 1e-3. A step-based
   schedule (3 warm-up epochs, cosine to 1e-5) makes mid-epoch resume exact. Weight decay
   0.01 (none on norms or embeddings), gradient clip 5.0, 40 epochs on full `train_fit`, 20
   epochs on the 25% subset.
-- **Time:** measured in G2a. The full run is accepted if 4 × (subset epoch time) ≤ 30 min.
+- **Time:** 0.242 s per micro-batch of 32, so 23.2 min per full `train_fit` epoch
+  including `val_dev` evaluation, and about 15.5 h for the 40-epoch M2b run.
 
 ---
 
@@ -502,7 +523,7 @@ references: list of [N_i, 2] float64 polylines (focal frame), one per scenario
 - **Preregistration (`docs/preregistration.md`, committed before any `val_final` access).**
   It records:
   - checkpoint SHA-256 values;
-  - code commit and analysis config hash;
+  - code commit and one analysis config hash per preregistered analysis;
   - the primary endpoint and tests (§4.2) and the non-inferiority margin;
   - α values and the arm list;
   - the H1–H6 thresholds.

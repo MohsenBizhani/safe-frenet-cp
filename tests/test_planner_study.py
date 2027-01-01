@@ -1,4 +1,5 @@
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
@@ -66,6 +67,9 @@ def test_mcnemar_exact():
     assert (result["b_new_only"], result["c_old_only"]) == (10, 2)
     assert result["p_value"] == pytest.approx(0.038574, abs=1e-6)  # 2 * P(X <= 2), n=12
     assert study.mcnemar_exact(new, new)["p_value"] == 1.0
+    huge = study.mcnemar_exact(np.ones(1362, bool), np.zeros(1362, bool))
+    assert huge["p_value"] == 0.0  # underflows, as in the G1 report
+    assert huge["log10_p_value"] == pytest.approx(1362 * -math.log10(2) + math.log10(2))
 
 
 def test_bootstrap_and_holm():
@@ -163,39 +167,107 @@ def _git(repo, *args):
     subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
 
 
+def _git_head(repo):
+    out = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+    )
+    return out.stdout.strip()
+
+
 def test_val_final_lock(tmp_path):
     repo = tmp_path / "repo"
-    repo.mkdir()
+    (repo / "src").mkdir(parents=True)
+    (repo / "docs").mkdir()
     _git(repo, "init", "-q")
     _git(repo, "config", "user.email", "t@example.com")
     _git(repo, "config", "user.name", "t")
+    (repo / "src" / "code.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", "src/code.py")
+    _git(repo, "commit", "-q", "-m", "code")
+    code_commit = _git_head(repo)
     prereg = repo / "docs" / "preregistration.md"
-    prereg.parent.mkdir()
-    body = {"checkpoint_sha256": ["a" * 64], "analysis_config_sha256": "c" * 64}
-    prereg.write_text(f"# Prereg\n\n```json\n{json.dumps(body)}\n```\n", encoding="utf-8")
     log = tmp_path / "access.jsonl"
+
+    def write_prereg(**body):
+        prereg.write_text(f"# Prereg\n\n```json\n{json.dumps(body)}\n```\n", encoding="utf-8")
+
+    def commit_prereg(message, **body):
+        write_prereg(**body)
+        _git(repo, "add", "docs/preregistration.md")
+        _git(repo, "commit", "-q", "-m", message)
 
     def access(prereg_path=prereg, ckpt=("a" * 64,), cfg="c" * 64):
         require_val_final_access("val_final", prereg_path, ckpt, cfg, "test", repo, log)
 
+    body = {
+        "code_commit": code_commit,
+        "checkpoint_sha256": ["a" * 64],
+        "analysis_config_sha256": ["c" * 64, "e" * 64],
+    }
     require_val_final_access("val_dev", None, [], None, "test", repo, log)  # other splits: free
     with pytest.raises(ValFinalLocked, match="--prereg"):
         access(prereg_path=None)
+    write_prereg(**body)
     with pytest.raises(ValFinalLocked, match="not committed"):
         access()
-    _git(repo, "add", "docs/preregistration.md")
-    _git(repo, "commit", "-q", "-m", "prereg")
+    commit_prereg("prereg", **body)
     with pytest.raises(ValFinalLocked, match="checkpoints not in"):
         access(ckpt=("b" * 64,))
-    with pytest.raises(ValFinalLocked, match="analysis config"):
+    with pytest.raises(ValFinalLocked, match="not one of the preregistered"):
         access(cfg="d" * 64)
     access()
+    access(cfg="e" * 64)  # a second preregistered analysis
     access(cfg=None)  # export: no config check
-    (repo / "docs" / "preregistration.md").write_text("changed", encoding="utf-8")
+    commit_prereg("single hash", **{**body, "analysis_config_sha256": "c" * 64})
+    access()
+    commit_prereg("no code commit", checkpoint_sha256=["a" * 64], analysis_config_sha256="c" * 64)
+    with pytest.raises(ValFinalLocked, match="code_commit"):
+        access()
+    commit_prereg("restore", **body)
+    (repo / "src" / "code.py").write_text("x = 2\n", encoding="utf-8")
     with pytest.raises(ValFinalLocked, match="uncommitted"):
         access()
+    _git(repo, "commit", "-q", "-a", "-m", "change code")  # committed, but not preregistered
+    with pytest.raises(ValFinalLocked, match="code changed since"):
+        access()
     records = [json.loads(line) for line in log.read_text().splitlines()]
-    assert len(records) == 2 and records[0]["purpose"] == "test"
+    assert len(records) == 4 and records[0]["purpose"] == "test"
+
+
+def test_paired_and_executed_safety():
+    feasible_a = np.array([1, 1, 1, 0, 1, 1], dtype=bool)
+    overlap_a = np.array([0, 1, 0, 1, 0, 0], dtype=bool)
+    feasible_b = np.array([1, 1, 0, 1, 1, 1], dtype=bool)
+    overlap_b = np.array([1, 0, 1, 1, 0, 0], dtype=bool)
+    pair = study.paired_safety(feasible_a, overlap_a, feasible_b, overlap_b)
+    # Common feasible scenarios: 0, 1, 4, 5. Scenarios 2 and 3 are excluded for both.
+    assert pair["n_common_feasible"] == 4
+    assert (pair["overlaps_a"], pair["overlaps_b"]) == (1, 1)
+    assert (pair["only_a"], pair["only_b"]) == (1, 1)
+    assert pair["p_value"] == pytest.approx(1.0)
+    executed = study.executed_safety(feasible_a, overlap_a)
+    assert (executed["n_feasible"], executed["overlaps_among_feasible"]) == (5, 1)
+    assert executed["feasible_only_rate"] == pytest.approx(0.2)
+    assert executed["feasible_and_overlap_rate"] == pytest.approx(1 / 6)
+    empty = study.paired_safety(~feasible_a & False, overlap_a, feasible_b, overlap_b)
+    assert empty["n_common_feasible"] == 0 and empty["rate_a"] is None and empty["p_value"] == 1.0
+
+
+def test_p_values_never_print_as_zero():
+    assert planner_cp_study._p_text(0.0) == "< 1e-300"
+    assert planner_cp_study._p_text(0.25) == "= 0.25"
+    assert planner_cp_study._p_text(1.03e-25) == "= 1.03e-25"
+
+
+def test_planner_hypotheses():
+    h = study.planner_hypotheses(0.09, 1e-9, -0.01, -0.008, 4.9, 5.5)
+    assert h["H4"]["must"] and not h["H4"]["goal"]
+    assert h["H5"]["must"] and h["H5"]["goal"]
+    assert h["H6"]["must"] and h["H6"]["goal"]  # 4.9 / 5.5 = 0.891
+    h = study.planner_hypotheses(0.11, 0.5, 0.001, 0.007, 5.6, 5.5)
+    assert not h["H4"]["must"] and not h["H4"]["goal"]  # p too large
+    assert not h["H5"]["must"] and not h["H6"]["must"]
+    assert study.planner_hypotheses(0.1, 0.0, 0.0, 0.0, None, 5.0)["H6"]["must"] is None
 
 
 # -- export and study end to end ---------------------------------------------------------
@@ -293,8 +365,87 @@ def test_study_end_to_end_with_resume(setup, capsys):
                 p = report["arms"][f"{geometry}-P-{weighting}@{alpha}"]["q"]
                 t = report["arms"][f"{geometry}-T-{weighting}@{alpha}"]["q"]
                 assert t <= p + 1e-12
-    assert "Gate G1" in (tmp / "study" / "report.md").read_text(encoding="utf-8")
+    text = (tmp / "study" / "report.md").read_text(encoding="utf-8")
+    for section in (
+        "Primary comparison (G1 thresholds)",
+        "Hypotheses H4",
+        "Safety decomposition",
+        "Sugeno weighting",
+        "one change per step",
+    ):
+        assert section in text
+    weighting = report["exploratory_sugeno_weighting"]
+    assert weighting["delta_feasible_rate"] == pytest.approx(
+        primary["feasible_rate_new"] - report["arms"]["PN-T-none@0.1"]["planner"]["feasible_rate"]
+    )
+    assert report["calib_cache_manifest_sha256"] != report["eval_cache_manifest_sha256"]
+    # The steps lead from the baseline to the primary arm, so their gains add up.
+    steps = report["steps"]
+    assert [x["comparison"].split("@")[0] for x in steps] == [
+        "ISO-T-sugeno",
+        "SR-T-sugeno",
+        "PN-T-sugeno",
+    ]
+    assert sum(x["delta_feasible_rate"] for x in steps) == pytest.approx(
+        primary["delta_feasible_rate"]
+    )
+    assert set(report["hypotheses"]) == {"H4", "H5", "H6"}
+    assert report["hypotheses"]["H4"]["delta_feasible_rate"] == primary["delta_feasible_rate"]
+    safety = report["safety"]
+    assert len(safety["paired_common_feasible"]) == 3 and len(safety["arms"]) == 4
+    for pair in safety["paired_common_feasible"].values():
+        assert pair["n_common_feasible"] <= primary["n"]
+        assert pair["overlaps_a"] - pair["overlaps_b"] == pair["only_a"] - pair["only_b"]
+    # A rerun with another chunk size must not reuse chunks that hold other rows.
+    assert planner_cp_study.main([*args, "--chunk-size=8"]) == 0
+    rerun = json.loads((tmp / "study" / "report.json").read_text(encoding="utf-8"))
+    for label, arm in report["arms"].items():
+        for name in ("feasible_rate", "true_overlap_rate"):
+            assert rerun["arms"][label]["planner"][name] == arm["planner"][name], label
     with pytest.raises(ValFinalLocked):
         planner_cp_study.main([*args, "--eval-split=val_final"])
     with pytest.raises(SystemExit):
         planner_cp_study.main([*args, "--calib-split=val_final"])
+
+
+@needs_planner
+def test_map_model_export_and_study(setup, tmp_path):
+    from src.predictor.hivt_lite_map import HiVTLiteMap
+
+    tmp, _ = setup
+    torch.manual_seed(0)
+    model = HiVTLiteMap()
+    checkpoint = tmp_path / "map.pt"
+    state = {
+        "model_state_dict": model.state_dict(),
+        "epoch": 1,
+        "model_name": "hivt_lite_map",
+        "model_config": model.config,
+    }
+    torch.save(state, checkpoint)
+    out_root = tmp_path / "preds"
+    for split in ("train_calibration", "val_dev"):
+        assert (
+            export_predictions.main(
+                [
+                    f"--checkpoint={checkpoint}",
+                    f"--cache-dir={tmp / 'cache'}",
+                    f"--split={split}",
+                    f"--out-root={out_root}",
+                    "--num-workers=0",
+                ]
+            )
+            == 0
+        )
+    sha = export_predictions.file_sha256(checkpoint)
+    axes = np.load(export_predictions.prediction_dir(out_root, sha, "val_dev") / "scale_axes.npy")
+    np.testing.assert_allclose(np.linalg.norm(axes, axis=-1), 1.0, atol=1e-5)
+    args = [
+        f"--checkpoint={checkpoint}",
+        f"--cache-dir={tmp / 'cache'}",
+        f"--pred-root={out_root}",
+        "--workers=0",
+        "--bootstrap=100",
+        f"--out-dir={tmp_path / 'study'}",
+    ]
+    assert planner_cp_study.main(args) == 0

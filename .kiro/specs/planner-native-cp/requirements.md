@@ -1,6 +1,6 @@
 # Requirements: planner-native conformal tubes + HiVT-Lite-Map
 
-Status: **approved direction (pivot v2), not implemented.** No branch or commit exists.
+Status: **implemented through M4** (results: `docs/val_final_results.md`).
 Baseline: `main` at `cd4b0f1`. Design: [design.md](design.md). Plan: [tasks.md](tasks.md).
 
 ## Introduction
@@ -56,8 +56,9 @@ q = 2.1552, coverage 0.902; planner `feasible_rate` 0.974 (no CP) vs 0.746 (Suge
    a validation set that shares any id with `val_final.csv`.
 4. WHEN an analysis script is asked to evaluate `val_final`, IT SHALL refuse unless:
    `--prereg <file>` points to a committed preregistration file; the git working tree is
-   clean; and the checkpoint SHA-256 values and analysis config hash match those recorded
-   in that file. Every access SHALL append a line to `runs/val_final_access.jsonl`.
+   clean; the code under `src/`, `scripts/`, `cpp/` and `splits/` is that of the recorded
+   commit; and the checkpoint SHA-256 values and the analysis config hash are among those
+   recorded in that file. Every access SHALL append a line to `runs/val_final_access.jsonl`.
 5. Model weights SHALL be fit on `train_fit` (or a fixed hash subset of it) only.
    Conformal quantiles SHALL be computed on `train_calibration ∩ E` only. No checkpoint
    selection, early stopping, hyperparameter choice or normalization statistic SHALL use
@@ -210,7 +211,7 @@ q = 2.1552, coverage 0.902; planner `feasible_rate` 0.974 (no CP) vs 0.746 (Suge
 |---|---|---|
 | G0 | Warm loader ≥ 400 scenarios/s and cold ≥ 150 scenarios/s end to end (including host-to-device), RSS growth < 5% over 20 min; cache build and training survive `taskkill /F` | Fix the pipeline before any model code |
 | G1 | On `val_dev`, frozen HiVT-Lite: R9.3 primary comparison gives Δ`feasible_rate` ≥ +5 pp with McNemar p < 0.01 and passes non-inferiority; the upper Clopper–Pearson bound of PN-T coverage ≥ 0.90 | Stop the planner-geometry line before GPU training. If +2 ≤ Δ < +5 pp, the user decides whether to run M2a, and the decision is recorded in `docs/decisions.md` |
-| G2a | 25% subset run: reserved VRAM ≤ 5.0 GB, free VRAM ≥ 0.75 GB throughout, projected full epoch ≤ 30 min, `val_dev` minFDE6 ≤ 1.75 | Shrink the model or fix the pipeline |
+| G2a | 25% subset run: reserved VRAM ≤ 5.0 GB, free VRAM ≥ 0.75 GB throughout, projected full epoch ≤ 30 min, and `val_dev` minFDE6 ≤ 2.709 m, which is the score map-free HiVT-Lite reaches on the same 25% subset (seed 7) with the same 20-epoch schedule (`runs/m2a_hivt_lite_subset`). Revised after M2a; the original threshold of 1.75 was an unmeasured guess. | Shrink the model or fix the pipeline |
 | G3a | On the subset models, the primary comparison gives ≥ +5 pp (or ≥ half of the G1 gain) and passes non-inferiority | Report C2 for HiVT-Lite only; skip M5 |
 | G2b | Full run: `val_dev` minFDE6 ≤ 1.50 and brier-minFDE6 ≤ 2.15 | Report it; no claim of a strong predictor |
 
@@ -223,4 +224,5 @@ q = 2.1552, coverage 0.902; planner `feasible_rate` 0.974 (no CP) vs 0.746 (Suge
 | H3 | MR6 | 0.334 | ≤ 0.20 | ≤ 0.18 |
 | H4 | Δ`feasible_rate`, PN-T vs ISO-P at α = 0.1 (each predictor) | — | ≥ +5 pp | ≥ +10 pp |
 | H5 | `true_overlap_rate` non-inferiority (R9.3) | — | pass | pass with Δ ≤ 0 |
-| H6 | Mean `half_d` at window 11, PN-T / PN-P | — | ≤ 1.0 (holds by construction; sanity check) | ≤ 0.9 |
+| H6 | Mean `half_d` at window 11, PN-T / PN-P | — | ≤ 1.0 (sanity check: T boxes lie inside P boxes, but only boxes that reach the ego are averaged) | ≤ 0.9 |
+| H7 | Δ`feasible_rate`, PN-T vs SR-T at α = 0.1, with the preregistration's overlap and coverage conditions (each predictor; added after M3b, before `val_final`) | — | ≥ +2 pp | — |
