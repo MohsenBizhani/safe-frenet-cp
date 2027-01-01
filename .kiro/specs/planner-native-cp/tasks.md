@@ -220,12 +220,13 @@ Commands: `docs/m2b_runbook.md` §1. The results were reported after M2b had run
   [1.5879, 1.6578], brier 2.1609 [2.1263, 2.1968]; HiVT-Lite 2.2347, 2.8773. `val_dev`
   steps ISO-P → ISO-T → SR-T → PN-T: map model +2.88 / +3.24 / +3.35 pp, HiVT-Lite
   +4.20 / +1.89 / +4.86 pp.
-- [ ] 5.3 Single `val_final` run of the study for HiVT-Lite and HiVT-Lite-Map; accuracy
+- [x] 5.3 Single `val_final` run of the study for HiVT-Lite and HiVT-Lite-Map; accuracy
   metrics with bootstrap CIs; H1–H7 marked met or not met; disclosures (design.md §9).
-  **Run done** (`docs/val_final_results.md`): PN-T vs ISO-P +9.04 pp (map) and +10.62 pp
+  **Done** (`docs/val_final_results.md`): PN-T vs ISO-P +9.04 pp (map) and +10.62 pp
   (HiVT-Lite), H7 +3.32 and +4.68 pp, all four confirmatory tests pass. H1–H3 not met. One
-  deviation: the planner was not rebuilt (`cpp/` unchanged). Still to archive: the map
-  model's planner report and the conditional coverage.
+  deviation: the planner was not rebuilt (`cpp/` unchanged). The map model's full planner
+  report is not archived (excerpt in `docs/val_final/`). Recommended configuration after
+  the run: HiVT-Lite-Map with PN-T-none (decision 12).
 - [ ] 5.4 (Optional) AV2 test-server export, accuracy only.
 
 ## Optional

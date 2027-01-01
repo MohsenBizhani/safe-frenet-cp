@@ -6,8 +6,11 @@ Preregistration: [preregistration.md](preregistration.md), locked in `cc8fbe3` (
 Evaluation: `val_final`, n = 12,549. The disclosures in the preregistration (§10) apply.
 
 Reports: [HiVT-Lite planner study](val_final/report_hivt_lite.md),
-[accuracy](val_final/accuracy_val_final.md). The HiVT-Lite-Map planner report is not
-archived yet; its numbers below are as the user reported them.
+[HiVT-Lite-Map excerpt](val_final/report_map_excerpt.md),
+[accuracy](val_final/accuracy_val_final.md),
+[conditional coverage](val_final/conditional_coverage.txt). The full HiVT-Lite-Map planner
+report is not archived; its numbers are as the user pasted them. Its conditional coverage
+counts add up to its reported coverage (11,239 of 12,549).
 
 ## 1. Confirmatory tests (fixed sequence, α = 0.1)
 
@@ -58,8 +61,8 @@ HiVT-Lite's values are not fully held out (disclosure 2).
 | PN-T coverage | 0.9017 | 0.8956 | 0.9022 | 0.8974 |
 | minFDE6 (m) | 1.6225 | 1.6532 | 2.2347 | 2.2726 |
 
-Both predictors lose 0.03–0.04 m of minFDE6, including the one whose configuration was not
-chosen on `val_dev`, so `val_final` is slightly harder.
+minFDE6 is 0.03–0.04 m worse on `val_final` for both predictors, including the one whose
+configuration was not chosen on `val_dev`, so `val_final` is slightly harder.
 
 ## 5. Exploratory
 
@@ -94,17 +97,18 @@ Paired on scenarios where both plans are feasible:
 | comparison | HiVT-Lite | HiVT-Lite-Map |
 |---|---|---|
 | PN-T vs `no_cp` | 8 vs 80 of 10,734 (p = 7.8e-20) | 5 vs 93 of 11,123 (p = 6.5e-27) |
-| PN-T vs ISO-P | 6 vs 0 of 9,401 (p = 0.031) | pending |
+| PN-T vs ISO-P | 6 vs 0 of 9,401 (p = 0.031) | 5 vs 1 of 9,988 (p = 0.125) |
+| PN-T vs PN-T-none | 8 vs 6 of 10,611 (p = 0.5) | 5 vs 9 of 11,054 (p = 0.22) |
 
 The tubes remove most overlaps among executed plans. PN-T's smaller sets also let through a
-few that ISO-P's larger sets avoided (p values are uncorrected).
+few that ISO-P's larger sets avoided, for both predictors (p values are uncorrected).
 
 ### 5.3 Sugeno weighting
 
 For HiVT-Lite, the unweighted arm is feasible more often in all 18 geometry × operator × α
-cells. PN-T-sugeno against PN-T-none: −0.51 pp (123 / 187 discordant, log10 p = −3.5).
-`val_dev` showed the same direction for both predictors. The map model's `val_final` row is
-pending.
+cells. PN-T-sugeno against PN-T-none: −0.51 pp (123 / 187 discordant, log10 p = −3.5). For
+HiVT-Lite-Map at α = 0.1: −0.46 pp (0.8864 against 0.8910). `val_dev` showed the same
+direction for both predictors.
 
 ### 5.4 Latency (`val_dev`, RTX 4060, batch 1, float32, 1,000 calls)
 
@@ -114,11 +118,32 @@ pending.
 | HiVT-Lite | 8.0 ms | 20.0 ms | 43.0 ms | 30.6 ms |
 
 Both p99 totals fit a 100 ms (10 Hz) cycle; the stages exclude perception. The planning
-stage's p99 is above the README's 15 ms target.
+stage varies most: 4.2 ms at p50 and 42.3 ms at p99 for the map model.
 
-### 5.5 Conditional coverage
+### 5.5 Conditional coverage (α = 0.1)
 
-Pending: it is in the two `report.json` files and not in the Markdown reports.
+| group (focal agent) | n | Map PN-T | Map ISO-P | Lite PN-T | Lite ISO-P |
+|---|---|---|---|---|---|
+| Sugeno weight, lowest third | 4,204 | 0.830 | 0.810 | 0.839 | 0.802 |
+| Sugeno weight, middle third | 4,126 | 0.918 | 0.939 | 0.914 | 0.938 |
+| Sugeno weight, highest third | 4,219 | 0.939 | 0.958 | 0.940 | 0.959 |
+| speed 0–2 m/s | 3,297 | 0.868 | 0.856 | 0.872 | 0.853 |
+| speed 2–8 m/s | 4,869 | 0.904 | 0.913 | 0.902 | 0.911 |
+| speed 8–15 m/s | 3,793 | 0.909 | 0.923 | 0.916 | 0.922 |
+| speed ≥ 15 m/s | 590 | 0.893 | 0.927 | 0.885 | 0.917 |
+| vehicle | 11,112 | 0.897 | 0.902 | 0.898 | 0.900 |
+| pedestrian | 799 | 0.892 | 0.929 | 0.894 | 0.935 |
+| bus | 414 | 0.860 | 0.833 | 0.899 | 0.821 |
+| cyclist | 157 | 0.904 | 0.936 | 0.873 | 0.904 |
+| motorcyclist | 67 | 0.836 | 0.940 | 0.881 | 0.910 |
+
+Speed and type refer to the focal agent. The thirds split the Sugeno weight at the terciles
+of the calibration set. Confidence intervals are in
+[conditional_coverage.txt](val_final/conditional_coverage.txt); they lie entirely below
+0.90 for the lowest third and for agents slower than 2 m/s in all four columns, and for
+buses in three. All four columns use the Sugeno weighting. Conditional coverage was not
+computed for the unweighted arms, so how much of the gap between the thirds the weighting
+causes is not known.
 
 ## 6. Deviation from the preregistration
 
@@ -142,3 +167,20 @@ Not supported:
 - A benefit from the Sugeno weighting.
 - A strong predictor (H1–H3 and gate G2b not met).
 - Anything about agents other than the focal one, or closed-loop driving.
+
+## 8. Recommended configuration (post hoc)
+
+**HiVT-Lite-Map with PN-T-none at α = 0.1**, chosen by the user after the `val_final` results
+were seen. The preregistered primary arm stays PN-T-sugeno, and the confirmatory results in
+section 1 are for it.
+
+| HiVT-Lite-Map, `val_final` | PN-T-none | PN-T-sugeno |
+|---|---|---|
+| Feasible | 0.8910 | 0.8864 |
+| Coverage [95% CI] | 0.8982 [0.8928, 0.9035] | 0.8956 [0.8901, 0.9009] |
+| Overlaps where both are feasible (n = 11,054) | 9 | 5 |
+
+The case for it: slightly more feasible plans with one component fewer, and `val_dev` showed
+the same direction (0.8916 against 0.8854). It is not shown to be safer, and its conditional
+coverage has not been computed. Its box area is 134.9 m² and `half_d` at 6 s is 4.81 m.
+Latency (38 ms p50, 78 ms p99) was measured with PN-T-sugeno boxes on `val_dev`.
