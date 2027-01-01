@@ -141,9 +141,29 @@ Speed and type refer to the focal agent. The thirds split the Sugeno weight at t
 of the calibration set. Confidence intervals are in
 [conditional_coverage.txt](val_final/conditional_coverage.txt); they lie entirely below
 0.90 for the lowest third and for agents slower than 2 m/s in all four columns, and for
-buses in three. All four columns use the Sugeno weighting. Conditional coverage was not
-computed for the unweighted arms, so how much of the gap between the thirds the weighting
-causes is not known.
+buses in three. All four columns use the Sugeno weighting.
+
+**The weighting causes most of the gap between the thirds.** A check run after the results,
+on `val_dev` with HiVT-Lite-Map, computed PN-T coverage by third with and without it:
+
+| Sugeno weight third | n | PN-T-sugeno [95% CI] | PN-T-none [95% CI] |
+|---|---|---|---|
+| lowest | 4,102 | 0.8354 [0.8237, 0.8467] | 0.9093 [0.9001, 0.9179] |
+| middle | 4,208 | 0.9292 [0.9210, 0.9368] | 0.9128 [0.9039, 0.9211] |
+| highest | 4,129 | 0.9395 [0.9317, 0.9465] | 0.8956 [0.8859, 0.9048] |
+
+The spread falls from 10.4 pp to 1.7 pp without the weighting. The counts add up to the
+`val_dev` coverages of the two arms (0.9017 and 0.9059). The remaining 1.7 pp is small but
+may not be noise (chi-square over the three thirds, p = 0.018, post hoc). Without weights the
+highest third is covered least, so the risk cues may carry some information, which the
+hand-set values overcorrect by a wide margin. Speed and type breakdowns have not been
+computed for PN-T-none.
+
+The check was run by the user with:
+
+```powershell
+python -c "import sys, numpy as np; sys.path.insert(0,'.'); from scripts import planner_cp_study as p; a=p.parse_args(['--checkpoint','runs/m2b_map_focal/final.pt']); sha=p.file_sha256(a.checkpoint); c=p.load_split(a,'train_calibration',sha); d=p.load_split(a,'val_dev',sha); cs=p.compute_scores(c); ds=p.compute_scores(d); e=np.quantile(cs['weights'][cs['keep']],[0,1/3,2/3,1]); e[0],e[-1]=-np.inf,np.inf; [print(arm, g, s['n'], round(s['coverage'],4)) for arm in ('PN-T-sugeno','PN-T-none') for g,s in p.conditional_coverage(ds['scores'][arm], p.conformal_quantile(cs['scores'][arm][cs['keep']],0.1), ds['keep'], d, ds['weights'], e).items() if g.startswith('sugeno')]"
+```
 
 ## 6. Deviation from the preregistration
 
@@ -161,6 +181,8 @@ Supported:
   Sugeno-CP discs for both predictors (+9.0 and +10.6 pp), without more overlap over all
   plans.
 - Calibrating in the planner's frame adds +3.3 and +4.7 pp beyond timewise, oriented sets.
+- The Sugeno weighting causes most of the coverage gap between weight groups (`val_dev`,
+  post hoc).
 
 Not supported:
 - That PN-T is safer than ISO-P. Among feasible plans ISO-P had fewer overlaps.
@@ -180,7 +202,9 @@ section 1 are for it.
 | Coverage [95% CI] | 0.8982 [0.8928, 0.9035] | 0.8956 [0.8901, 0.9009] |
 | Overlaps where both are feasible (n = 11,054) | 9 | 5 |
 
-The case for it: slightly more feasible plans with one component fewer, and `val_dev` showed
-the same direction (0.8916 against 0.8854). It is not shown to be safer, and its conditional
-coverage has not been computed. Its box area is 134.9 m² and `half_d` at 6 s is 4.81 m.
-Latency (38 ms p50, 78 ms p99) was measured with PN-T-sugeno boxes on `val_dev`.
+The case for it: slightly more feasible plans with one component fewer, `val_dev` showed the
+same direction (0.8916 against 0.8854), and on `val_dev` its coverage is far more even across
+the Sugeno-weight thirds (0.896 to 0.913 against 0.835 to 0.940). It is not shown to be
+safer, and its coverage by speed and type has not been computed. Its box area is 134.9 m² and
+`half_d` at 6 s is 4.81 m. Latency (38 ms p50, 78 ms p99) was measured with PN-T-sugeno boxes
+on `val_dev`.

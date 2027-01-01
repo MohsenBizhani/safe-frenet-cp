@@ -37,13 +37,16 @@ Full results are in [docs/val_final_results.md](docs/val_final_results.md).
 - The accuracy targets were not met. HiVT-Lite-Map reaches minFDE6 1.65 m and
   brier-minFDE6 2.19.
 - The hand-set Sugeno weighting lowered feasibility: in all 18 matched comparisons for
-  HiVT-Lite, and at α = 0.1 for HiVT-Lite-Map.
+  HiVT-Lite, and at α = 0.1 for HiVT-Lite-Map. It also causes most of the coverage gap
+  between weight groups. On `val_dev` (HiVT-Lite-Map, `PN-T`, checked after the results) the
+  spread across three weight groups is 10.4 pp with it and 1.7 pp without.
 
 ## Limits
 
 - Coverage is marginal, not per scenario. With `PN-T-sugeno` on HiVT-Lite-Map it is 0.830 in
-  the lowest third of Sugeno weights and 0.868 for focal agents slower than 2 m/s. It has
-  not been computed for the recommended `PN-T-none`.
+  the lowest third of Sugeno weights and 0.868 for focal agents slower than 2 m/s
+  (`val_final`). The recommended `PN-T-none` ranges from 0.896 to 0.913 across the weight
+  groups on `val_dev`; its coverage by speed and type has not been computed.
 - Neither `PN-T` arm is shown to be safer than the discs. Where both plans were feasible,
   `PN-T-sugeno` overlapped the recorded track more often than `ISO-P-sugeno` (5 scenarios
   against 1 on HiVT-Lite-Map, 6 against 0 on HiVT-Lite). On HiVT-Lite-Map, `PN-T-none`
